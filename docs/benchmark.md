@@ -1,6 +1,6 @@
 # 性能对比: 本实现 vs llama.cpp vs vLLM
 
-同一张 GPU、同一个模型 (Qwen3.8-27B, 4bit 权重), 单序列 (batch = 1) 的 prefill / decode 速度对比, 以及 llama.cpp 为了速度在精度上的"偷工减料"。测试日期 2026-11-10。
+同一张 GPU、同一个模型 (Qwen3.8-27B, 4bit 权重), 单序列 (batch = 1) 的 prefill / decode 速度对比, 以及 llama.cpp 为了速度在精度上的"偷工减料"。测试日期 2026-11-10。第 8 节是华为 NPU (Atlas 300I Duo) 上的框架对比, 测试日期 2026-11-24。
 
 ## 1. 结论
 
@@ -178,3 +178,78 @@ KL = KL(p_cpu ‖ p_x), 相对误差 = ‖logits_x − logits_cpu‖ / ‖logits
 - vLLM 的 8bit KV 是 fp8 e4m3 + 每 tensor 静态 scale, 本实现和 llama.cpp 是 q8_0 (每 32 个元素一个 scale), 位数相同但格式不同
 - 只测了单序列; vLLM 的强项 (连续批处理、多请求并发、prefix cache) 不在本次对比范围
 - 没有测投机解码 (MTP), 三家都没开
+
+## 8. 华为 NPU (Atlas 300I Duo) 上的框架对比
+
+同一张 Atlas 300I Duo (2x Ascend 310P3) 上, Qwen3.8-27B 的现有推理框架调研与速度对比。测试日期 2026-11-24。
+
+### 8.1 结论
+
+- **310P 上 Qwen3.8-27B 的 4bit 推理, 现有框架没有一个真正可用**: llama.cpp CANN 后端是唯一能加载 4bit 权重的, 但 310P 上所有量化类型的矩阵乘都不支持 (回退 CPU), 开 NPU 反而比它自己纯 CPU 慢一半 (decode 2.75 vs 5.35 tok/s)
+- 官方路线 (vLLM-Ascend) 在 310P 上只有 W8A8 (且 DeltaNet 整块不量化、保持 fp16), 没有 4bit; 权重量化位数不同, 速度不可直接对比, 数字仅列作参考: 同硬件社区实测单流 decode 2~8.6 tok/s、冷 prefill 1k~2k 上下文约 450 tok/s
+- 本实现 (W4A8, 双芯 TP2): prefill 1024 = 564 tok/s, decode 21.3 tok/s @ctx1024 / 20.9 @ctx3100
+
+### 8.2 框架支持情况调研
+
+| 框架 | Qwen3.8-27B | 310P 支持 | 4bit (310P) | 说明 |
+|---|---|---|---|---|
+| vLLM-Ascend | ✅ [官方教程](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html) | ✅ 专用 310p 镜像 + [w8a8-310p 权重](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-310p) | ❌ 只有 W8A8 | W4A8/W4A4 只在 910B/950 系列; FP8 权重在 300I Duo 直接拒绝加载 (无 FP8 matmul) |
+| MindIE | ❌ | — | — | Qwen3.5/3.6 都尚未支持 ([昇腾社区答复](https://www.hiascend.com/developer/blog/details/02177215341346233233)), 3.8 更没有 |
+| SGLang | ✅ 仅 910B (官方 [4x910B3 测试](https://github.com/sgl-project/sglang/issues/50478)) | ❌ ([feature request](https://github.com/sgl-project/sglang/issues/13917) 无人响应自动关闭) | — | |
+| llama.cpp (CANN) | ✅ | ✅ 可编译运行 | ⚠️ 名义上 | 310P 上量化 MUL_MAT 全部不支持, 实际 CPU 在算 (见 8.4) |
+| [ascend310p-llm](https://github.com/ychy7001/ascend310p-llm) (社区) | ❌ 只有 MoE (Qwen3.8-Flash-Next / Qwen3.6-35B-A3B) | ✅ | W4A8 仅 MoE | 基于 vllm-ascend 社区 fork + 自定义算子 (310P cube 无原生 INT4, 用两组 INT4 limb 模拟) |
+
+### 8.3 测试环境
+
+与第 2 节同一台机器 (EPYC 9115 16 核)。NPU: Atlas 300I Duo, 2x Ascend 310P3 (2026-11-22 更换的新卡, 关 DDR ECC 后每芯约 46GB 显存, 纯读带宽实测 204 GB/s/芯), 驱动 26.1.1, CANN toolkit 9.0.0。两芯之间 P2P 不可用, 芯间数据交换走 host 中转 (详见 [npu_hw.md](npu_hw.md))。
+
+| 实现 | 版本 | 模型 / 量化 |
+|---|---|---|
+| 本实现 | `6ed9e3b` (NPU v10), `libqwen_npu2.so` 双芯 TP2 | RedHatAI INT4 safetensors (同 3.3 节), decode W4A8 / prefill W8 |
+| llama.cpp | `a4d4f2f` (与第 3 节同一提交), `-DGGML_CANN=ON -DSOC_TYPE=Ascend310P3` | 同一个 Q4_K_M GGUF (同 4 节) |
+
+llama.cpp 编译脚本: `bench_cmp/build_llama_cann.sh` (仓库外)。运行必须设 `ACLNN_CACHE_LIMIT=0`, 否则第一个 kernel 就报 `BinaryGetFunction failed (AsStrided)` 崩溃。
+
+### 8.4 速度实测
+
+口径: prefill = 空上下文处理 1024 token; decode = 指定上下文深度下连续生成 (本实现 20 token x 2 轮取稳定值, llama-bench 64 token x 2 次重复)。单序列, 随机 token。
+
+| 配置 | prefill 1024 (tok/s) | decode @0 / @1024 / @3072 (tok/s) |
+|---|---|---|
+| **本实现 (TP2, W4A8)** | **564** | — / **21.3** / **20.9** |
+| llama.cpp CANN `-ngl 99` (双芯) | 28.2 | 2.75 / 2.73 / 2.69 |
+| llama.cpp 同一二进制 `-ngl 0` (纯 CPU) | 28.4 | 5.35 / 5.33 / 5.19 |
+
+- 本实现比 llama.cpp CANN 快: prefill **20 倍**, decode **7.7~7.8 倍**; 而且 llama.cpp 开 NPU 比它自己纯 CPU 还慢 (decode 慢 48%, prefill 持平), NPU offload 是负收益
+- 原因: ggml-cann 在 310P 上对所有量化类型 (q4_0/q8_0, q4_k 更不在支持列表) 的 MUL_MAT 都返回不支持 (`ggml/src/ggml-cann/ggml-cann.cpp` 的 `supports_op`, 注释 "Q4 && Q8 per group is not support on 310p device"), 权重根本不进显存 (运行中 npu-smi 显存只涨约 0.4GB), 全部矩阵乘回退 CPU, NPU 只跑 norm/rope 等小算子, 还要来回搬激活
+- llama.cpp 纯 CPU 的 5.35 tok/s 高于本实现 CPU 版的 3.6 (第 2 节年代), 一部分原因是本编译 `GGML_NATIVE=OFF` 下 llama.cpp 仍用手写 AVX512 kernel, 且其 CPU 后端多年优化; 这不影响 NPU 结论
+- 本实现本次 doorbell 走 memcpy 回退 (新卡 BAR resource4 当前只暴露 1GB, 8GB 窗口映射不成立), 即便如此 decode 仍比旧卡 BAR 直访版的 20.55 略好
+
+### 8.5 vLLM-Ascend W8A8 参考数据 (未本机复测, 量化位数不同)
+
+官方在 300I Duo 上的推荐配置是 ModelSlim W8A8 (W4 不可用), 其中 **48 层 DeltaNet 整块不量化** (in_proj_qkv/z/a/b、out_proj、conv1d 全 fp16, 权重合计约 34GiB, 本实现约 17GB), 所以它读的权重字节数约为本实现 2 倍, 速度天然不可直接对比。同硬件 (Atlas 300I Duo, TP2, eager) 的社区完整实测 ([tsii42/Qwen3.8-27B-W8A8-Dynamic-Ascend-310P-vLLM](https://huggingface.co/tsii42/Qwen3.8-27B-W8A8-Dynamic-Ascend-310P-vLLM), CANN 9.1 / vLLM-Ascend 0.27.1rc 310p 镜像):
+
+- 单流 decode: 短上下文 8.2~8.6 tok/s, 长上下文 2~7 (2k: 4.0, 32k: 5.5, 128k: 3.2, 192k: 2.5); 开满优化 (MTP 投机 + decode graph + cpu binding) 10.7
+- 冷 prefill: 2k 上下文 454 tok/s, 32k 160, 192k 81 (随长度大幅下降; 本实现 prefill 564 @1k, 33k 长上下文实测 408)
+- 并发吞吐 (vLLM 强项): offered 32 req/s 时合计输出 111.65 tok/s (本实现 B=4 batch decode 原型为 51 tok/s, 见 npu_impl.md)
+- 稳定性: 需 `VLLM_ASCEND_310P_GDN_WY=torch` 规避 GDN native WY 路径引擎崩溃, 另有 prefix-caching + MTP 同开输出损坏、长上下文引擎卡死等已知 issue
+
+### 8.6 DeltaNet (GDN) 实现差异
+
+vLLM-Ascend 310P 路径 (`vllm_ascend/_310p/ops/fla/`, 自定义算子 `csrc/moe/chunk_gated_delta_rule_fwd_h_vllm` 等) 与本实现 (qwen_npu v7 `k_dnc`) 的核心差异:
+
+| | vLLM-Ascend 310P | 本实现 |
+|---|---|---|
+| GDN 权重 | 不量化 (fp16) | INT4 (decode W4A8) |
+| chunk WY 前缀 | AscendC 普通 fp16 mmad (native, 实测会崩) 或 torch fp32 (验证配方强制此路径, 慢) | split-fp16 (hi+lo 双 fp16 残差) mmad, 全部约 23 个小 mmad |
+| 块间状态链 | **fp16** (kernel 模板 `ElementH = half`, 每个 chunk 状态写回 GM 都截断一次; fp32 只在出入口) | fp32 全程 |
+| decode 递推 | fp16 输入 + fp16 存储的 SSM 状态 (torch_npu 算子不支持 fp32 state) | fp32 向量递推, 状态 fp32 常驻 |
+| 数值异常处理 | isfinite 日志开关 (只记日志不切换), WY 路径靠环境变量人工定死 | 无需 (split-fp16 下 KL 增量 ~1e-5/层) |
+
+本实现当年实测过: delta rule 的 v−u 抵消会把进入 u 的 fp16 噪声放大几个量级, 普通 fp16 mmad 的 KL 直接崩到 1+ (见 [npu_impl.md](npu_impl.md) v7), 这与 vLLM-Ascend native WY 路径跑崩、被迫退回 torch fp32 的现象一致 — 同一个数值问题, 两边的解法分别是 "split-fp16 留在 cube" 和 "退出 cube 用真 fp32"。
+
+### 8.7 其他注意事项
+
+- llama.cpp 在 310P 上的糟糕表现有公开佐证 ([issue #22271](https://github.com/ggml-org/llama.cpp/issues/22271): gemma4-26b-a4b 6~8 tok/s, 双 NPU 无加速, 比笔记本 CPU 还慢)
+- vLLM-Ascend 的 FP8 权重 (Qwen3.8-27B-FP8) 在 300I Duo 上明确拒绝加载 (无 FP8 matmul, 见其量化文档)
+- W8A8 数字来自社区仓库自述, 协议与本文不同 (如 decode 含服务端调度), 仅供量级参考; 按用户要求未在本机复跑 (量化位数不同, 对比无意义)
