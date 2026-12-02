@@ -8,7 +8,7 @@
 
 测量全部通过 OpenAI 兼容服务的流式接口完成 (`tests/bench_api.py`, 客户端计时, 服务端代码零改动), commit `bc62b8f`, RTX 6000D, Q4_K_M, 服务默认采样 (enable_thinking=false, seed 固定)。问题设计为连续书写整数 (模型会一直续写不停), 保证输出不会提前结束。
 
-输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开:
+输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开; 速度 = (实收 token 数 − 1) / (首末 token 到达间隔), 首 token 的生成时间不计入 (在 role→首token 里):
 
 | 上下文 | 输出 token 数 | decode 速度 |
 |---|---|---|
