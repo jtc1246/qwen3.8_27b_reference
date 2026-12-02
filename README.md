@@ -2,14 +2,13 @@
 
 从零实现的 Qwen3.8-27B 推理。C++ 部分没有第三方依赖, 直接读取 GGUF 量化模型 (目前使用 [bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF) 的 `Q4_K_M`), 完成文本主干的前向和采样; python 部分负责 tokenizer、图片和 OpenAI 兼容服务。
 
-## 性能 (CUDA, 真实 API 路径实测)
+## 性能测试
 
-测量全部通过 OpenAI 兼容服务的流式接口完成 (`tests/bench_api.py`, 客户端计时, 服务端代码零改动), commit `bc62b8f`, RTX 6000D, Q4_K_M, 服务默认采样 (enable_thinking=false, seed 固定):
+### CUDA
 
-- 输入: 240 条恰好 1024 token 的 user 消息 (内容为连续书写整数, 模型会一直续写不停), 单个请求从空上下文一路 prefill 到 240k; 每条消息边界即一个前缀缓存点 (恰好对齐 k×1024), 下图逐 chunk 速度取自各缓存点文件的落盘时刻
-- 输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开
+测量全部通过 OpenAI 兼容服务的流式接口完成 (`tests/bench_api.py`, 客户端计时, 服务端代码零改动), commit `bc62b8f`, RTX 6000D, Q4_K_M, 服务默认采样 (enable_thinking=false, seed 固定)。问题设计为连续书写整数 (模型会一直续写不停), 保证输出不会提前结束。
 
-![Qwen3.8-27B CUDA prefill 速度曲线 (0→240k)](docs/pf_curve_240k.png)
+输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开:
 
 | 上下文 | 输出 token 数 | decode 速度 |
 |---|---|---|
@@ -19,6 +18,10 @@
 | 16384 | 1024 | 67.2 tok/s |
 | 65536 | 1024 | 65.0 tok/s |
 | 240k (245768) | 1024 | 46.3 tok/s |
+
+输入 (prefill): 240 条恰好 1024 token 的 user 消息, 单个请求从空上下文一路 prefill 到 240k; 每条消息边界即一个前缀缓存点 (恰好对齐 k×1024), 下图逐 chunk 速度取自各缓存点文件的落盘时刻:
+
+![Qwen3.8-27B CUDA prefill 速度曲线 (0→240k)](resources/pf_curve_240k.png)
 
 ## 文档
 
