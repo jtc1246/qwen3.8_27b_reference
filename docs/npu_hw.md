@@ -1,6 +1,6 @@
 # 昇腾 310P 硬件特性与本项目的设计约束
 
-Atlas 300I Duo (双 310P3) 上与本项目直接相关的硬件数字, 以及它们如何决定 NPU 实现 ([npu_impl.md](npu_impl.md)) 的各项选择。数字均为实测 (ECC 已关, 时钟按 1.08GHz 折算); 完整的硬件特性记录在本机 ascend_usage 仓库 `docs/310P-PERFORMANCE.md`。
+Atlas 300I Duo (双 310P3) 上与本项目直接相关的硬件数字, 以及它们如何决定 NPU 实现 ([npu_impl.md](npu_impl.md)) 的各项选择。数字均为实测 (ECC 已关, 时钟按 1.08GHz 折算); 完整的硬件特性记录在 ascend_usage 仓库的 [docs/310P-PERFORMANCE.md](https://github.com/jtc1246/ascend_usage/blob/add-cpp-usage-demos/docs/310P-PERFORMANCE.md)。
 
 ## 1. 关键数字
 
