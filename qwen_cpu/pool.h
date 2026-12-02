@@ -33,13 +33,10 @@ void worker_main(int tid) {
     uint32_t seen = 0;
     while (true) {
         uint32_t g;
-        for (int s = 0;; s++) { // 先自旋一段时间, 之后 futex 休眠, 避免空闲时占满 CPU
+        for (int s = 0;; s++) { // 先裸自旋一段时间, 之后 futex 休眠, 避免空闲时占满 CPU (500000 次裸迭代约等于原 20000 次 _mm_pause 的时长)
             g = G_gen.load(std::memory_order_acquire);
             if (g != seen) break;
-            if (s < 20000)
-                _mm_pause();
-            else
-                G_gen.wait(seen, std::memory_order_acquire);
+            if (s >= 500000) G_gen.wait(seen, std::memory_order_acquire);
         }
         seen = g;
         work(tid);
@@ -69,7 +66,7 @@ template <class F> void run(int items, F&& f) { // f(item, tid), tid 范围 [0, 
     G_gen.fetch_add(1, std::memory_order_release);
     G_gen.notify_all();
     PoolInternal::work(0);
-    while (G_pending.load(std::memory_order_acquire) != 0) _mm_pause();
+    while (G_pending.load(std::memory_order_acquire) != 0) {}
 }
 
 } // namespace Pool
