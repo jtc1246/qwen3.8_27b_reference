@@ -661,7 +661,12 @@ void prefill(int sq, const int* tokens, int n, const float* embd, const uint8_t*
         eval_chunk(tokens + i, T, embd ? embd + (size_t)r * D : nullptr, embd_mask ? embd_mask + i : nullptr, pos3 ? pos3 + i * 3 : nullptr, i + T == n);
         for (int t = i; embd_mask && t < i + T; t++) r += embd_mask[t];
         i += T;
-        if (P && ck < P->n_pts && P->pos[ck] == i) pf_flush(sq, ++ck, true);
+        if (P && ck < P->n_pts && P->pos[ck] == i) ck++; // 过了这个 state 点
+        if (P) { // 每个 chunk 结束就把已算完的缓存点全部交给写盘线程 (KV 能写就写, 只受 chunk 粒度约束); state 点在切开处拷出
+            int p1 = P->pf_next;
+            while (p1 < P->n_pts && P->pos[p1] <= i) p1++;
+            if (p1 > P->pf_next) pf_flush(sq, p1, P->pos[p1 - 1] == i && P->st[p1 - 1]);
+        }
     }
     if (P) pf_flush(sq, P->n_pts, false);
     G_pf_busy.store(0);
