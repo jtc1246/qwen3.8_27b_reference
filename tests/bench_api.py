@@ -20,6 +20,7 @@ p.add_argument("--kmax", type=int, default=240, help="超长请求的 chunk 数 
 p.add_argument("--phase", default="all", choices=["sanity", "bigpf", "decode", "all"])
 p.add_argument("--out", default="/root/local_llm/logs/qwen_api_curve.json")
 p.add_argument("--msgs-cache", default="/root/local_llm/logs/qwen_api_msgs.json", help="消息链构造结果缓存")
+p.add_argument("--decode-list", default="64:64,64:256,64:1024,1024:64,1024:256,1024:1024,4096:1024,16384:1024,65536:1024", help="decode 组合, 逗号分隔的 ctx:n")
 args = p.parse_args()
 qwen_tok.load(os.path.join(args.hf_dir, "tokenizer.json"))
 U = urllib.parse.urlparse(args.base)
@@ -161,10 +162,10 @@ if args.phase in ("bigpf", "all"):  # 超长请求: prefill 曲线 (目录监视
     th.join()
     print(f"ℹ️ 缓存点文件事件 {len(res['watch'])} 条 (dir/meta 各一半)", file=sys.stderr, flush=True)
 if args.phase in ("decode", "all"):
-    for ctx, ns in ((64, (64, 256, 1024)), (1024, (64, 256, 1024)), (4096, (1024,)), (16384, (1024,)), (65536, (1024,))):
-        for n in ns:
-            G_start += 1000000
-            base = G_start
-            run_until_full(f"decode @ctx {ctx}", ctx, n, lambda att, b=base, c=ctx: [build_single(c, b + att * 37)])  # 每次尝试换起始数字, 不命中缓存
+    for item in args.decode_list.split(","):
+        ctx, n = (int(x) for x in item.split(":"))
+        G_start += 1000000
+        base = G_start
+        run_until_full(f"decode @ctx {ctx}", ctx, n, lambda att, b=base, c=ctx: [build_single(c, b + att * 37)])  # 每次尝试换起始数字, 不命中缓存
 json.dump(res, open(args.out, "w"), ensure_ascii=False)
 print(f"✅ 原始计时已写入 {args.out}", file=sys.stderr, flush=True)

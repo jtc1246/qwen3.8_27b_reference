@@ -23,6 +23,29 @@
 
 ![Qwen3.8-27B CUDA prefill 速度曲线 (0→240k)](resources/pf_curve_240k.png)
 
+### NPU (昇腾 310P 双芯)
+
+服务端 `--type npu` (RedHatAI INT4, Atlas 300I Duo 双芯张量并行), 测量方式与 CUDA 相同 (同一客户端与问题设计, 服务端代码同一状态)。NPU 后端不支持前缀缓存, 没有逐 chunk 曲线, role→首token 即含每次现场 prefill 的时间:
+
+| 上下文 | 输出 token 数 | decode 速度 | role→首token (含 prefill) |
+|---|---|---|---|
+| 64 | 64 / 256 / 1024* | 21.1 / 21.1 / 21.0 tok/s | 0.20s |
+| 1024 | 64 / 256 / 1024 | 20.9 / 20.9 / 20.8 tok/s | 1.83s |
+| 4096 | 1024 | 20.3 tok/s | 7.5s |
+| 16384 | 1024 | 18.4 tok/s | 34.3s |
+| 32768 | 1024 | 16.4 tok/s | 79.5s |
+
+\* ctx 64 输出 1024 的组 8 个 seed 都提前结束 (最多实收 1016 个), 该格取实收 1016 的那次; 其余组都收满。
+
+### CPU
+
+随手短测 (AVX-512, 16 线程), 方式同上:
+
+| 上下文 | 输出 token 数 | decode 速度 | role→首token (含 prefill) |
+|---|---|---|---|
+| 64 | 64 | 3.5 tok/s | 3.0s |
+| 1024 | 64 | 3.4 tok/s | 49.1s (prefill ~21 tok/s) |
+
 ## 文档
 
 - [docs/model.md](docs/model.md): 模型结构、计算公式、GGUF 格式与 Q4_K_M 量化方式
