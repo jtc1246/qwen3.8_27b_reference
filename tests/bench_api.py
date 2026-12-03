@@ -17,7 +17,8 @@ p.add_argument("--base", default="http://127.0.0.1:8003/v1")
 p.add_argument("--hf-dir", default="/root/local_llm/models/qwen38_27b_hf")
 p.add_argument("--cache-dir", default="/root/local_llm/qwen_pf_curve_cache", help="服务端的缓存目录 (监视用, 必须与服务端一致)")
 p.add_argument("--kmax", type=int, default=240, help="超长请求的 chunk 数 (每个 1024 token)")
-p.add_argument("--phase", default="all", choices=["sanity", "bigpf", "decode", "all"])
+p.add_argument("--phase", default="all", choices=["sanity", "bigpf", "decode", "all", "ttft"])
+p.add_argument("--ttft-list", default="960,4000", help="首 token 延迟测试的输入总 token 数 (含生成提示), 逗号分隔")
 p.add_argument("--out", default="/root/local_llm/logs/qwen_api_curve.json")
 p.add_argument("--msgs-cache", default="/root/local_llm/logs/qwen_api_msgs.json", help="消息链构造结果缓存")
 p.add_argument("--decode-list", default="64:64,64:256,64:1024,1024:64,1024:256,1024:1024,4096:1024,16384:1024,65536:1024", help="decode 组合, 逗号分隔的 ctx:n")
@@ -129,6 +130,37 @@ def stream_request(contents, n_take, seed=0):  # 发流式请求, 收 n_take 个
     return r
 
 
+def ttft_request(contents, seed=0, hold=0.3):  # 请求体大头先发, 留最后 1 字节; 发出最后 1 字节时开始计时, 到收到第一个输出 token
+    body = json.dumps({"messages": [{"role": "user", "content": c} for c in contents], "stream": True, "enable_thinking": False, "seed": seed}, ensure_ascii=False).encode()
+    conn = http.client.HTTPConnection(U.hostname, U.port, timeout=3600)
+    conn.putrequest("POST", U.path + "/chat/completions")
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Content-Length", str(len(body)))
+    conn.endheaders()
+    conn.send(body[:-1])
+    time.sleep(hold)  # 等大头稳定到达服务端缓冲
+    t0 = time.perf_counter()
+    conn.send(body[-1:])
+    resp = conn.getresponse()
+    r = {"t_hdr": time.perf_counter() - t0, "t_role": None, "t_first": None}
+    first = True
+    while r["t_first"] is None:
+        line = resp.readline()
+        if not line or line.startswith(b"data: [DONE]"):
+            break
+        if not line.startswith(b"data: "):
+            continue
+        obj = json.loads(line[6:])
+        if not obj.get("choices"):
+            continue
+        if first:
+            first, r["t_role"] = False, time.perf_counter() - t0
+            continue
+        r["t_first"] = time.perf_counter() - t0
+    conn.close()
+    return r
+
+
 def show(tag, r, n_out):
     got = len(r["times"])
     sp = (got - 1) / (r["times"][-1] - r["times"][0]) if got > 1 else 0.0
@@ -167,5 +199,14 @@ if args.phase in ("decode", "all"):
         G_start += 1000000
         base = G_start
         run_until_full(f"decode @ctx {ctx}", ctx, n, lambda att, b=base, c=ctx: [build_single(c, b + att * 37)])  # 每次尝试换起始数字, 不命中缓存
+if args.phase == "ttft":
+    for item in args.ttft_list.split(","):
+        total = int(item)
+        for rep in range(3):
+            s = 3000000 + total * 10 + rep  # 每次换起始数字, 不命中缓存
+            c = build_single(total, s)
+            r = ttft_request([c])
+            res.setdefault("ttft", []).append({"total": total, "rep": rep, **r})
+            print(f"ℹ️ 首token延迟 @输入 {total} (第{rep}次): 头 {r['t_hdr']:.3f}s, role {r['t_role']:.3f}s, 首token {r['t_first']:.3f}s", file=sys.stderr, flush=True)
 json.dump(res, open(args.out, "w"), ensure_ascii=False)
 print(f"✅ 原始计时已写入 {args.out}", file=sys.stderr, flush=True)
