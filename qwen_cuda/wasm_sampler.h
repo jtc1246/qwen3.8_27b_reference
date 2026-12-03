@@ -28,6 +28,8 @@ const int VOCAB = 248320;
 const uint32_t WASM_STACK = 1 << 20; // 每个实例的 wasm 栈 (WAMR exec env)
 const int INSN_LIMIT = 2000000000; // 每次调用 (全局构造 / sampler_init / sample) 最多执行的 wasm 指令数, 超过即报错, 防止死循环卡住 decode
 const uint32_t POOL_BYTES = 1u << 30; // WAMR 内部分配的内存池, mmap 后按需占用物理内存
+const uint64_t OUT_CAP = 4 << 20; // 自定义输出缓冲 (prelude 的 qs_output) 4MB
+const uint64_t QUOTA_INIT = 1 << 20, QUOTA_TOK = 2 * (VOCAB + 1000); // 输出额度: sampler_init 1MB, 每 token 2*(词表+1000), 未用完累积
 
 struct Job {
     std::atomic<uint32_t> seq{0}, done{0}; // 调用方 seq + 1 提交 (worker 在 seq 上等), worker 做完后 done = seq (调用方在 done 上等)
@@ -41,6 +43,16 @@ struct Job {
     int ret = 0; // op 2: sample 的返回值
     bool ok = false; // 是否成功, 失败时 err 是原因
     char err[512] = {};
+    char qerr[256] = {}; // 非空 = sample 输出超额被截断: 本 token 照常返回, 引擎在它之后以此报错结束
+    uint64_t out_reserve = 0; // op 1: 输出 store 预留字节数 (总额度上限, 由调用方按 max_new 算好)
+    uint32_t max_calls = 0; // op 1: offs 项数上限 (init + 每 token 一次)
+    // 自定义输出 store: worker 顺序追加 (永不搬移), 读方 (python) 以 n_calls 为发布点随机读, offs[i] = 第 i 次调用 (0 是 sampler_init) 的输出结束偏移
+    uint8_t* store = nullptr;
+    uint64_t store_cap = 0;
+    uint64_t* offs = nullptr;
+    uint32_t offs_cap = 0;
+    std::atomic<uint32_t> n_calls{0}; // 已完成且输出已入 store 的调用数 (release 发布)
+    uint64_t quota = 0; // 剩余输出额度 (只有 worker 访问)
     // 以下只有 worker 访问
     uint8_t* buf = nullptr;
     size_t buf_cap = 0;
@@ -49,6 +61,7 @@ struct Job {
     wasm_exec_env_t env = nullptr;
     wasm_function_inst_t f_sample = nullptr;
     uint64_t a_logits = 0; // logits 缓冲在线性内存里的偏移 (memory.grow 后 native 地址可能变, 每次重新换算)
+    uint64_t a_out = 0, a_outlen = 0; // qs_output / qs_output_len 的偏移
 };
 Job G_jobs[MAXS];
 std::atomic<uint32_t> G_ready{0}; // 0 未启动, 1 可用, 2 初始化失败; 只在 prefill 里 (按 ticket 串行) 启动, 不会并发
@@ -69,10 +82,6 @@ inline void fwake(std::atomic<uint32_t>& a) { sc(202, (long)&a, 129, 0x7fffffff)
 inline void* mmap_anon(size_t n) {
     long r = sc(9, 0, (long)n, 3, 0x22, -1, 0); // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
     return r < 0 && r > -4096 ? nullptr : (void*)r;
-}
-
-__attribute__((target("avx,f16c"))) void to_fp16(const float* src, uint16_t* dst, int n) { // n 是 8 的倍数; 就近舍入 (RNE)
-    for (int i = 0; i < n; i += 8) _mm_storeu_si128((__m128i*)(dst + i), _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
 }
 
 void unload(Job& J) {
@@ -104,8 +113,60 @@ bool check_addr(Job& J, uint64_t a, uint64_t bytes, const char* what) { // 整�
     return false;
 }
 
+bool collect_out(Job& J, const char* what, bool is_init) { // 调用结束后收取自定义输出: 读 qs_output_len, 额度检查, 拷进 store 并发布
+    if (!check_addr(J, J.a_outlen, 4, "qs_output_len")) return false;
+    int32_t len = *(int32_t*)wasm_runtime_addr_app_to_native(J.inst, J.a_outlen);
+    if (len < 0) {
+        snprintf(J.err, sizeof(J.err), "%s 把输出长度写成了负数 (%d), 输出不合法", what, len);
+        return false;
+    }
+    if ((uint64_t)len > OUT_CAP) { // 超过缓冲本身: 输出不合法 (与负数同类), 该次调用直接失败
+        snprintf(J.err, sizeof(J.err), "%s 输出 %d 字节, 超过 4MB 缓冲 (%llu), 输出不合法", what, len, (unsigned long long)OUT_CAP);
+        return false;
+    }
+    uint64_t wr = len;
+    if ((uint64_t)len > J.quota) { // 超额度: init 直接失败; sample 截断到剩余额度, 本 token 照常返回, 之后由引擎报错结束
+        if (is_init) {
+            snprintf(J.err, sizeof(J.err), "%s 输出 %d 字节, 超过剩余额度 %llu", what, len, (unsigned long long)J.quota);
+            return false;
+        }
+        snprintf(J.qerr, sizeof(J.qerr), "%s 输出 %d 字节, 超过剩余额度 %llu, 输出已截断, 生成结束", what, len, (unsigned long long)J.quota);
+        wr = J.quota;
+    }
+    uint32_t n = J.n_calls.load(std::memory_order_relaxed);
+    uint64_t start = n ? J.offs[n - 1] : 0;
+    if (n >= J.offs_cap || start + wr > J.store_cap) { // 额度总和 = store 预留, 正常到不了这里
+        snprintf(J.err, sizeof(J.err), "%s 输出 store 已满 (调用 %u, 偏移 %llu)", what, n, (unsigned long long)start);
+        return false;
+    }
+    if (wr) {
+        if (!check_addr(J, J.a_out, wr, "qs_output")) return false;
+        memcpy(J.store + start, wasm_runtime_addr_app_to_native(J.inst, J.a_out), wr);
+    }
+    J.offs[n] = start + wr;
+    J.quota -= wr;
+    J.n_calls.store(n + 1, std::memory_order_release);
+    return true;
+}
+
 bool load(Job& J) {
     unload(J);
+    if (J.store_cap < J.out_reserve || J.offs_cap < J.max_calls) { // store 复用, 不够才重映射 (匿名 mmap 按需占物理内存)
+        if (J.store) sc(11, (long)J.store, (long)J.store_cap, 0);
+        if (J.offs) sc(11, (long)J.offs, (long)J.offs_cap * 8, 0);
+        J.store_cap = (J.out_reserve + 4095) & ~(uint64_t)4095;
+        J.offs_cap = J.max_calls;
+        J.store = (uint8_t*)mmap_anon(J.store_cap);
+        J.offs = (uint64_t*)mmap_anon(((uint64_t)J.offs_cap * 8 + 4095) & ~(uint64_t)4095);
+        if (!J.store || !J.offs) {
+            J.store_cap = 0, J.offs_cap = 0;
+            snprintf(J.err, sizeof(J.err), "输出 store 预留 %llu 字节失败", (unsigned long long)J.out_reserve);
+            return false;
+        }
+    }
+    J.n_calls.store(0, std::memory_order_relaxed);
+    J.quota = QUOTA_INIT;
+    J.qerr[0] = 0;
     if (J.buf_cap < J.n_wasm) {
         if (J.buf) sc(11, (long)J.buf, (long)J.buf_cap, 0);
         J.buf_cap = (J.n_wasm + 4095) & ~(size_t)4095;
@@ -136,12 +197,19 @@ bool load(Job& J) {
     wasm_function_inst_t f_start = wasm_runtime_lookup_function(J.inst, "_initialize"); // reactor 模块: 全局构造函数
     if (f_start && !call(J, f_start, 0, nullptr, nullptr, "全局构造 (_initialize)")) return false;
     wasm_function_inst_t f_ptr = func(J, "qs_logits_ptr"), f_alloc = func(J, "qs_alloc"), f_init = func(J, "qs_init");
+    wasm_function_inst_t f_out = func(J, "qs_output_ptr"), f_outlen = func(J, "qs_output_len_ptr");
     J.f_sample = func(J, "qs_sample");
-    if (!f_ptr || !f_alloc || !f_init || !J.f_sample) return false;
+    if (!f_ptr || !f_alloc || !f_init || !f_out || !f_outlen || !J.f_sample) return false;
     wasm_val_t r[1], a[3];
     if (!call(J, f_ptr, 0, nullptr, r, "qs_logits_ptr")) return false;
     J.a_logits = (uint32_t)r[0].of.i32;
-    if (!check_addr(J, J.a_logits, (uint64_t)VOCAB * 2, "logits 缓冲")) return false;
+    if (!check_addr(J, J.a_logits, (uint64_t)VOCAB * 4, "logits 缓冲")) return false;
+    if (!call(J, f_out, 0, nullptr, r, "qs_output_ptr")) return false;
+    J.a_out = (uint32_t)r[0].of.i32;
+    if (!check_addr(J, J.a_out, OUT_CAP, "qs_output 缓冲")) return false;
+    if (!call(J, f_outlen, 0, nullptr, r, "qs_output_len_ptr")) return false;
+    J.a_outlen = (uint32_t)r[0].of.i32;
+    if (!check_addr(J, J.a_outlen, 4, "qs_output_len")) return false;
     uint32_t a_data = 0;
     if (J.n_cdata) {
         if (J.n_cdata > 0x7fffffff) {
@@ -161,7 +229,8 @@ bool load(Job& J) {
     a[0].kind = WASM_I32, a[0].of.i32 = J.thinking;
     a[1].kind = WASM_I32, a[1].of.i32 = (int32_t)a_data; // 没有 custom_data 时为 0 (nullptr)
     a[2].kind = WASM_I64, a[2].of.i64 = (int64_t)J.n_cdata;
-    return call(J, f_init, 3, a, nullptr, "sampler_init");
+    if (!call(J, f_init, 3, a, nullptr, "sampler_init")) return false;
+    return collect_out(J, "sampler_init", true);
 }
 
 bool sample(Job& J) {
@@ -169,12 +238,13 @@ bool sample(Job& J) {
         snprintf(J.err, sizeof(J.err), "没有加载采样模块");
         return false;
     }
-    if (!check_addr(J, J.a_logits, (uint64_t)VOCAB * 2, "logits 缓冲")) return false;
-    to_fp16(J.logits, (uint16_t*)wasm_runtime_addr_app_to_native(J.inst, J.a_logits), VOCAB); // 用户代码可能 memory.grow, 每次重新换算地址
+    if (!check_addr(J, J.a_logits, (uint64_t)VOCAB * 4, "logits 缓冲")) return false;
+    memcpy(wasm_runtime_addr_app_to_native(J.inst, J.a_logits), J.logits, (uint64_t)VOCAB * 4); // f32 原样给 wasm; 用户代码可能 memory.grow, 每次重新换算地址
+    J.quota += QUOTA_TOK; // 本 token 的输出额度 (未用完的累积)
     wasm_val_t r[1];
     if (!call(J, J.f_sample, 0, nullptr, r, "sample")) return false;
     J.ret = r[0].of.i32;
-    return true;
+    return collect_out(J, "sample", false);
 }
 
 void* worker_main(void* arg) { // 槽 (intptr_t)arg 的 worker; 槽 0 的 worker 负责初始化 WAMR, 其余等它
@@ -247,15 +317,29 @@ bool wait(int sq) { // 等槽 sq 最近一次提交的任务做完
 
 } // namespace WasmSamplerInternal
 
-bool load(int sq, const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking) { // 新实例 + sampler_init; 失败时 error(sq) 是原因
+bool load(int sq, const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking, int max_new) { // 新实例 + sampler_init; 失败时 error(sq) 是原因; max_new 决定输出 store 的预留 (总额度上限)
     Job& J = G_jobs[sq];
     if (!WasmSamplerInternal::start()) {
         snprintf(J.err, sizeof(J.err), "wasm 运行时不可用: %s", G_init_err);
         return false;
     }
     J.wasm = wasm, J.n_wasm = n, J.cdata = cdata, J.n_cdata = n_cdata, J.thinking = thinking;
+    J.out_reserve = QUOTA_INIT + ((uint64_t)max_new + 2) * QUOTA_TOK;
+    J.max_calls = (uint32_t)max_new + 4;
     WasmSamplerInternal::post(sq, 1);
     return WasmSamplerInternal::wait(sq);
+}
+
+int64_t out_get(int sq, uint32_t idx, uint8_t* dst) { // 第 idx 次调用 (0 是 sampler_init, i+1 是第 i 个 token) 的自定义输出: 返回字节数并拷到 dst (容量至少 4MB), 还没有返回 -1
+    Job& J = G_jobs[sq];
+    if (idx >= J.n_calls.load(std::memory_order_acquire)) return -1;
+    uint64_t s = idx ? J.offs[idx - 1] : 0, e = J.offs[idx];
+    if (dst && e > s) memcpy(dst, J.store + s, e - s);
+    return (int64_t)(e - s);
+}
+
+const char* pending_error(int sq) { // 最近一次 sample 输出被截断的待报错误 (该 token 已照常返回), 没有返回 nullptr
+    return G_jobs[sq].qerr[0] ? G_jobs[sq].qerr : nullptr;
 }
 
 void sample_post(int sq, const float* logits) { // 提交采样, 不等 (logits 在 sample_wait 返回前保持不变)
@@ -281,10 +365,12 @@ const char* error(int sq) { return G_jobs[sq].err; }
 
 char G_err[MAXS][128];
 
-bool load(int sq, const uint8_t*, uint32_t, const uint8_t*, uint64_t, bool) {
+bool load(int sq, const uint8_t*, uint32_t, const uint8_t*, uint64_t, bool, int) {
     snprintf(G_err[sq], sizeof(G_err[sq]), "本 so 编译时没有 WAMR (未设置 WAMR_DIR), 不支持自定义采样");
     return false;
 }
+int64_t out_get(int, uint32_t, uint8_t*) { return -1; }
+const char* pending_error(int) { return nullptr; }
 void sample_post(int, const float*) {}
 bool sample_wait(int sq, int& tok) {
     tok = -1;

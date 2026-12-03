@@ -33,6 +33,9 @@ python -u router.py --gguf ... --hf-dir ... --cache-dir /path/to/cache_root --sa
 | `sampler_data` | string, 可选 | base64, 解码后最多 1MB, 原样交给 `sampler_init` (`custom_data`); 只能和 `sampler_cpp` 一起用 |
 
 - 有 `sampler_cpp` 时内置采样不起作用: `temperature`、`seed` 等都被忽略, 随机数需要自己生成 (种子可以放在 `sampler_data` 里)
+- **自定义输出** (采样代码写进 `out` 的二进制, 见下一节) 以 base64 原样返回, 没写就是空字符串; 没有 `sampler_cpp` 的请求完全没有这些字段:
+  - 非流式: 响应顶层 `sampler_init_output` (string, `sampler_init` 的输出) 和 `sampler_outputs` (string 数组, 每个 token 一条, 条数等于 `usage.completion_tokens`)
+  - 流式: 每个 token 的 chunk 顶层带 `sampler_output`; `sampler_init` 的输出作为 `sampler_init_output` 挂在**第一个 token 的 chunk** 上 (不单独造消息, 依赖消息数统计 token 数的客户端不受影响); 开头的 role 预告 chunk 和收尾 chunk 没有这些字段
 - 经 router 请求时 `model` 要选 cuda 后端 (如 `qwen3.8-27b-cuda`); 发给 cpu 后端返回 400
 - 返回格式与普通请求相同: 开 thinking 时思考结束 token 之前的内容在 `reasoning_content`, 之后在 `content`; 以 im_end 结束时 `finish_reason` 是 `stop`, 上下文用完是 `length`; `usage` 照常统计
 - 出错时 (编译失败、函数缺失或签名不对、运行时越界 / 死循环 / trap、返回值不合法): 非流式返回 400 `{"error": {"message": "..."}}`; 流式在已经发出的 token 之后发一个 `data: {"error": {...}}` 事件。错误信息里有编译器输出或出错原因, 以及出错前已生成的 token 数
@@ -43,18 +46,19 @@ python -u router.py --gguf ... --hf-dir ... --cache-dir /path/to/cache_root --sa
 实现两个函数:
 
 ```cpp
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len);
-int sample(void* data);
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
+int sample(void* data, void* out, int& out_len);
 ```
 
 - `sampler_init`: 每个请求开始时调用一次。`is_thinking_mode` 是本次是否开了 thinking (开了的话生成从思考中开始); `custom_data` / `custom_data_len` 是 `sampler_data` 解码后的二进制, 整个请求内有效, 不传时是 nullptr / 0
-- `sample`: 每生成一个 token 调用一次 (包括第一个), `data` 是本步的 `QS_VOCAB` (248320) 个 logits, 每个是 fp16 (IEEE half, 小端), 用 `qs_half_to_float` 转成 float; 返回本步的 token id
+- `out` / `out_len`: 自定义输出通道 (返回给客户端, 见上面的响应字段)。`out` 是固定的 4MB 缓冲 (加载时就在, 调用之间不清零), 往里写任意二进制 (可以含 `\0`) 并把字节数写进 `out_len` 即可; `out_len` 每次调用前被清零, 不写就是没有输出。**额度**: `sampler_init` 1MB, 之后每个 token `2 * (QS_VOCAB + 1000)` 字节 (正好够全词表 fp16 概率 + 2000 字节调试信息), 没用完的累积不作废。`sample` 单次写入超过剩余额度 (但没超 4MB 缓冲) 时: 本 token 照常返回, 其输出**截断到剩余额度**, 紧接着本请求以出错结束 (流式在该 token 的 chunk 之后发 error 事件); `sampler_init` 超额度则直接报错 (没有承载它输出的消息)。`out_len` 超过 4MB 缓冲或为负数是**输出本身不合法** (内容无从读取), 该次调用直接失败、token 不返回; 真往缓冲外写则是越界 trap
+- `sample`: 每生成一个 token 调用一次 (包括第一个), `data` 是本步的 `QS_VOCAB` (248320) 个 logits, 每个是 float32 (引擎的原始输出, 小端); 返回本步的 token id
 - 每个请求一个全新的实例: 全局变量从初值开始, 在请求内一直保持, 不跨请求。已经输出了哪些 token、是否还在思考、随机数状态、计数器等都由代码自己用全局变量维护 (服务端不再传入历史)
 - 何时结束完全由代码决定: 返回 im_end (`QS_IM_END`) 结束生成; thinking 模式下返回思考结束 token (`QS_THINK_END`) 结束思考、开始正文, 思考中不能直接返回 im_end (要先结束思考)。没有其他结束信号, 也没有长度限制, 一直不返回 im_end 就生成到上下文用完
 - 以下内容已自动包含 ([wasm_sampler/prelude.h](../wasm_sampler/prelude.h)), 不需要也不应该自己声明:
   - 常量 `QS_VOCAB` (248320)、`QS_N_TEXT` (248044)、`QS_IM_END` (248046)、`QS_THINK_END` (248069)
   - `bool qs_allowed(int id, bool in_thinking)`: 返回值是否合法 (见下面的 token 范围)
-  - `float qs_half_to_float(uint16_t h)`: fp16 转 float
+  - `float qs_half_to_float(uint16_t h)`: fp16 转 float (工具, 比如解析自己以 fp16 压缩的输出)
 - 编译: wasm32 (wasi-sdk, clang, C++23, `-O2`, 无异常、无 RTTI)。可以 include 标准 C / C++ 头文件, 用 STL 容器和算法、`new` / `malloc`; 不能调用需要系统接口的函数 (printf、文件、time、clock 等), 用了会编译失败 ("编译结果有导入")
 - `sample` 和 `sampler_init` 必须是普通的 C++ 函数, 签名完全一致; 不能写成 `extern "C"`, 参数或返回值类型不对会编译失败并提示要求的签名
 - 运行限制: 内存最多 1GB, 每次 `sample` / `sampler_init` (以及全局构造函数) 最多约 20 亿条 wasm 指令 (约 2s), 超出、越界访问、`__builtin_trap` 都会让本请求出错
@@ -101,15 +105,15 @@ def chat(question, sampler_cpp, sampler_data=b"", thinking=False, base="http://1
 // 样例: 贪心
 bool G_think = false; // 还在思考中
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) { G_think = is_thinking_mode; }
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) { G_think = is_thinking_mode; }
 
-int sample(void* data) {
-    const uint16_t* h = (const uint16_t*)data;
+int sample(void* data, void* out, int& out_len) {
+    const float* h = (const float*)data;
     int best = -1;
     float bv = 0;
     for (int i = 0; i < QS_VOCAB; i++) {
         if (!qs_allowed(i, G_think)) continue;
-        float v = qs_half_to_float(h[i]);
+        float v = h[i];
         if (best < 0 || v > bv) best = i, bv = v;
     }
     if (best == QS_THINK_END) G_think = false;
@@ -141,22 +145,22 @@ r = chat("用一句话介绍一下北京。", open("wasm_sampler/examples/top_k.
 bool G_think = false;
 int G_budget = 0, G_n = 0; // 思考 token 上限, 已生成的思考 token 数
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) {
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_think = is_thinking_mode;
     if (custom_data_len >= 4) memcpy(&G_budget, custom_data, 4);
 }
 
-int sample(void* data) {
+int sample(void* data, void* out, int& out_len) {
     if (G_think && G_n >= G_budget) {
         G_think = false;
         return QS_THINK_END;
     }
-    const uint16_t* h = (const uint16_t*)data;
+    const float* h = (const float*)data;
     int best = -1;
     float bv = 0;
     for (int i = 0; i < QS_VOCAB; i++) {
         if (!qs_allowed(i, G_think)) continue;
-        float v = qs_half_to_float(h[i]);
+        float v = h[i];
         if (best < 0 || v > bv) best = i, bv = v;
     }
     if (G_think) G_n++;
@@ -179,18 +183,18 @@ print(r["usage"]["completion_tokens"], r["choices"][0]["message"]["content"]) # 
 bool G_think = false;
 const uint8_t* G_ban = nullptr; // 位图, 整个请求内有效
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) {
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_think = is_thinking_mode;
     if (custom_data_len >= QS_VOCAB / 8) G_ban = (const uint8_t*)custom_data;
 }
 
-int sample(void* data) {
-    const uint16_t* h = (const uint16_t*)data;
+int sample(void* data, void* out, int& out_len) {
+    const float* h = (const float*)data;
     int best = -1;
     float bv = 0;
     for (int i = 0; i < QS_VOCAB; i++) {
         if (!qs_allowed(i, G_think) || (G_ban && (G_ban[i >> 3] >> (i & 7) & 1))) continue;
-        float v = qs_half_to_float(h[i]);
+        float v = h[i];
         if (best < 0 || v > bv) best = i, bv = v;
     }
     if (best == QS_THINK_END) G_think = false;
@@ -218,12 +222,12 @@ print(r["choices"][0]["message"]["content"]) # Hello! I am Qwen (Tongyi Qianwen)
 const int* G_tok = nullptr;
 uint64_t G_n = 0, G_i = 0;
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) {
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_tok = (const int*)custom_data;
     G_n = custom_data_len / 4;
 }
 
-int sample(void* data) { return G_i < G_n ? G_tok[G_i++] : QS_IM_END; }
+int sample(void* data, void* out, int& out_len) { return G_i < G_n ? G_tok[G_i++] : QS_IM_END; }
 ```
 
 ```python
@@ -234,11 +238,25 @@ print(r["choices"][0]["message"]["content"]) # 你好，世界！
 
 开 thinking 时在序列中间放一个思考结束 token (248069), 之前的进 `reasoning_content`, 之后的进 `content`。
 
-#### 5.6 常见错误
+#### 5.6 输出全词表概率和调试信息
+
+完整代码见 [wasm_sampler/examples/dump_probs.cpp](../wasm_sampler/examples/dump_probs.cpp): 贪心采样, 每步把全词表 softmax 概率 (fp16, `QS_VOCAB*2` 字节) 加一行调试文本写进 `out`, `sampler_init` 输出初始化信息; `sampler_data` 前 4 字节 (int32 小端) 是步数上限。客户端从 `sampler_outputs` (或流式的 `sampler_output`) base64 解码后按 fp16 解析:
+
+```python
+import numpy as np
+r = chat("用一句话介绍一下北京。", open("wasm_sampler/examples/dump_probs.cpp").read(), struct.pack("<i", 8))
+print(base64.b64decode(r["sampler_init_output"]).decode()) # init: thinking=0 data_len=4
+for o in r["sampler_outputs"]:
+    raw = base64.b64decode(o)
+    probs = np.frombuffer(raw[:248320 * 2], dtype=np.float16) # 全词表概率, 和 ≈ 1
+    print(raw[248320 * 2:].decode(), "sum=", probs.sum()) # |step=0 tok=98116 p=0.999634 ...
+```
+
+#### 5.7 常见错误
 
 | 写法 | 结果 |
 | --- | --- |
-| 没写 `sample`, 或写成 `int sample(float*)` | 编译失败: "缺少 int sample(void* data) 的定义" |
+| 没写 `sample`, 或写成 `int sample(float*)` | 编译失败: "缺少 int sample(void* data, void* out, int& out_len) 的定义" |
 | `float sample(void*)` | 编译失败: "返回值类型不对" |
 | 调用 printf / time | 编译失败: "编译结果有导入" |
 | 死循环 | "instruction limit exceeded" (约 2s 后) |
@@ -279,10 +297,12 @@ print(r["choices"][0]["message"]["content"]) # 你好，世界！
 | 导出 | 作用 |
 | --- | --- |
 | `_initialize` | reactor 模块的全局构造 (链接器生成) |
-| `qs_logits_ptr()` | logits 缓冲 `uint16_t qs_logits[QS_VOCAB]` 的地址 |
+| `qs_logits_ptr()` | logits 缓冲 `float qs_logits[QS_VOCAB]` 的地址 |
 | `qs_alloc(n)` | `malloc(n)`, 服务端用它在线性内存里放 custom_data |
-| `qs_init(thinking, p, n)` | 调用 `sampler_init` |
-| `qs_sample()` | 调用 `sample(qs_logits)` |
+| `qs_output_ptr()` | 自定义输出缓冲 `uint8_t qs_output[4MB]` 的地址 |
+| `qs_output_len_ptr()` | 输出长度 `int qs_output_len` 的地址 (服务端调用后读取) |
+| `qs_init(thinking, p, n)` | 清零 `qs_output_len` 后调用 `sampler_init` |
+| `qs_sample()` | 清零 `qs_output_len` 后调用 `sample(qs_logits, qs_output, qs_output_len)` |
 
 另外替换了 libc++ 的 `__libcpp_verbose_abort` 和全部 `operator new` / `delete`: libc++.a 里预编译的 `std::sort` 等带断言, 默认的断言失败处理和 `operator new` 的 new_handler 路径都会经 `fprintf(stderr)` 引入 WASI 导入; 替换成直接 `__builtin_trap()` (运行时报 unreachable) 和 `malloc` / `free` 后, 用 STL 不会产生任何导入。
 
@@ -292,8 +312,9 @@ print(r["choices"][0]["message"]["content"]) # 你好，世界！
 - 线程: python 的 prefill / decode 线程是 glibc 创建的, 里面不能用 musl 的 malloc / errno / 锁, 所以 WAMR 的所有调用都放在本 so 自己创建的 musl 线程里: 每个槽一个 worker (共 8 个, 16MB 栈)。第一次加载模块时才创建线程并初始化 WAMR (在按 ticket 串行的 prefill 里, 不会并发), 不用自定义采样就不占任何资源
 - 内存: WAMR 内部分配全部来自初始化时 mmap 的 1GB 内存池 (`Alloc_With_Pool`, 带锁, 多个 worker 同时用没问题), 线性内存由 WAMR 自己 mmap
 - 调用方式: 每个槽一个 `Job` (`seq` / `done` 两个计数), 调用方写好参数后 `seq + 1` 并 futex 唤醒该槽的 worker, worker 做完 `done = seq` 并唤醒; 等待都是直接 futex syscall。采样可以先提交 (`sample_post`) 再等 (`sample_wait`)
-- 加载 (每个请求一次, 在 `qwen_prefill` 开头): 卸载该槽上一个实例 → 复制 wasm 字节 (WAMR 要求模块存续期间 buffer 有效) → `wasm_runtime_load` → 检查没有导入 → 实例化 (wasm 栈 1MB) → 调 `_initialize` → 取 `qs_logits_ptr` 并检查整个缓冲区在线性内存内 → 有 custom_data 时 `qs_alloc` 后复制进去 → 调 `qs_init`。任何一步失败, 这个请求不做 prefill, 直接以 done 4 结束 (没有 token)。下一个请求不用自定义采样时卸载旧实例
-- 采样: fp32 logits 用 F16C (`_mm256_cvtps_ph`, 就近舍入) 转成 fp16 直接写进线性内存 (每次重新换算地址, 用户代码可能 memory.grow), 调 `qs_sample`。每次调用前设置指令上限 20 亿条, 超过时 WAMR 报 "instruction limit exceeded"; trap、越界等异常的信息原样写进错误
+- 加载 (每个请求一次, 在 `qwen_prefill` 开头): 卸载该槽上一个实例 → 复制 wasm 字节 (WAMR 要求模块存续期间 buffer 有效) → `wasm_runtime_load` → 检查没有导入 → 实例化 (wasm 栈 1MB) → 调 `_initialize` → 取 `qs_logits_ptr` / `qs_output_ptr` / `qs_output_len_ptr` 并检查整个缓冲区在线性内存内 → 有 custom_data 时 `qs_alloc` 后复制进去 → 重置输出额度 (1MB) 和输出 store → 调 `qs_init` 并收取输出。任何一步失败, 这个请求不做 prefill, 直接以 done 4 结束 (没有 token)。下一个请求不用自定义采样时卸载旧实例
+- 采样: fp32 logits 原样 memcpy 进线性内存 (引擎原始输出不降精度; 每次重新换算地址, 用户代码可能 memory.grow), 调 `qs_sample`。每次调用前设置指令上限 20 亿条, 超过时 WAMR 报 "instruction limit exceeded"; trap、越界等异常的信息原样写进错误
+- 自定义输出: 每次 `qs_init` / `qs_sample` 返回后读 `qs_output_len`, 做额度检查 (init 1MB, 每次 sample 前 += `2*(VOCAB+1000)`, 超过剩余额度或 4MB 报错), 从线性内存拷进该槽的输出 store (worker 的 mmap 区, 按 max_new 的总额度上限预留 virtual, 追加写永不搬移, 以原子计数发布); python 在拿到 token 后用 `qwen_wasm_out(槽, idx, buf)` 随机读 (0 是 init, i+1 是第 i 个 token), 与 worker 无锁并发安全
 - 返回值检查 (`qwen.cpp` 的 `wasm_check`): 只接受 `[0, 248044)`、思考中的思考结束 token、不在思考中时的 im_end (与内置采样相同); 思考状态由服务端按实际输出维护 (本请求开了 thinking 且还没输出思考结束 token)。不合法、或 wasm 出错时该槽以 done 4 结束, 原因写进槽的 `err`, `qwen_slot_error` 返回给 python
 - 结束: im_end 在停止 token 列表里, 遇到即结束 (与内置采样相同, 会写输出缓存点); 生成上限是上下文 (`max_new` = ctx - prompt 长度)
 
@@ -305,4 +326,4 @@ print(r["choices"][0]["message"]["content"]) # 你好，世界！
 
 ### 6. 测试
 
-`tests/test_wasm_sampler.py --base ... --hf-dir <tokenizer.json 所在目录>` (经 router 时加 `--model qwen3.8-27b-cuda`), 覆盖: 编译错误和各种签名错误的提示、include 宿主机文件 (chroot 里不存在)、调用 WASI 函数、源码 / sampler_data 超过 1MB、`sample` / `sampler_init` / 全局构造的死循环、越界、各种不合法返回值、第 6 次 sample 时 trap (非流式和流式)、按给定 token 序列输出 (开 / 关 thinking, 逐字节相同)、fp16 贪心与内置 temperature=0 输出相同、top_k 示例同一种子输出相同、与内置采样混合并发、两个慢采样器并行; `--long` 另测一直不返回 im_end 时生成到上下文用完。
+`tests/test_wasm_sampler.py --base ... --hf-dir <tokenizer.json 所在目录>` (经 router 时加 `--model qwen3.8-27b-cuda`), 覆盖: 编译错误和各种签名错误的提示、include 宿主机文件 (chroot 里不存在)、调用 WASI 函数、源码 / sampler_data 超过 1MB、`sample` / `sampler_init` / 全局构造的死循环、越界、各种不合法返回值、第 6 次 sample 时 trap (非流式和流式)、按给定 token 序列输出 (开 / 关 thinking, 逐字节相同)、f32 贪心与内置 temperature=0 输出相同、top_k 示例同一种子输出相同、与内置采样混合并发、两个慢采样器并行; 输出通道的测试在 `tests/test_wasm_output.py` (全词表概率+调试信息、流式/非流式一致、空输出、额度累积、init 超额、超 4MB 缓冲); `--long` 另测一直不返回 im_end 时生成到上下文用完。

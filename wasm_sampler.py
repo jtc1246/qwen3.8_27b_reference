@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 自定义采样: 把请求带来的 C++ 代码 (不可信) 编译成 wasm, 缓存在磁盘 (<源码字符串 utf-8 的 sha256>.wasm, 永不删除; 改了 prelude / 镜像 / 编译参数需要手动清空缓存目录); 接口见 wasm_sampler/prelude.h
+# 自定义采样: 把请求带来的 C++ 代码 (不可信) 编译成 wasm, 缓存在磁盘 (<sha256(prelude + 源码)>.wasm, 永不删除, prelude 变了自动不命中; 改了镜像 / 编译参数仍需手动清空缓存目录); 接口见 wasm_sampler/prelude.h
 # 编译隔离: 每次编译把 chroot 镜像 (Rocky 9 rootfs + 精简的 wasi-sdk, 一个 tar) 解压到临时目录 (--wasm-tmp-dir 下, 默认 /dev/shm) 里独立的子目录, unshare --net + chroot 里以 root 编译, 用完删除, 编译之间不共享任何文件
 # 不对源码做任何文本检查 (只限制大小), 编译期能读到的只有镜像里的文件; 编译后检查没有导入, 运行时限制在 C++ 侧 (WAMR)
 # 只有真正收到自定义采样请求时才用到镜像和缓存目录, 没配置或不存在时只让这个请求报错
@@ -22,9 +22,9 @@ MAX_ERR = 8000 # 返回给客户端的编译输出最多字符数
 G_image = None # chroot 镜像 tar, None 表示未配置
 G_dir = None # 缓存目录: <sha256>.wasm
 G_tmp = None # 编译用的临时目录放在这里: qwen_wasm_<pid>_<uuid>, 用完删除
-SIGS = [("undefined symbol: sample(void*)", "缺少 int sample(void* data) 的定义 (函数名或参数类型不对)"),
-        ("undefined symbol: sampler_init(bool, void*, unsigned long long)", "缺少 void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) 的定义 (函数名或参数类型不对)"),
-        ("differ only in their return type", "返回值类型不对: 要求 int sample(void* data) 和 void sampler_init(bool, void*, uint64_t)"),
+SIGS = [("undefined symbol: sample(void*, void*, int&)", "缺少 int sample(void* data, void* out, int& out_len) 的定义 (函数名或参数类型不对)"),
+        ("undefined symbol: sampler_init(bool, void*, unsigned long long, void*, int&)", "缺少 void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) 的定义 (函数名或参数类型不对)"),
+        ("differ only in their return type", "返回值类型不对: 要求 int sample(void*, void*, int&) 和 void sampler_init(bool, void*, uint64_t, void*, int&)"),
         ("different language linkage", "sample / sampler_init 不能声明成 extern \"C\"")] # 链接 / 编译报错里的特征 -> 提示
 
 
@@ -110,12 +110,12 @@ def compile(src): # 返回 wasm bytes
         raise CompileError(f"源码 {len(code)} 字节, 超过上限 {MAX_SRC}")
     if G_dir is None:
         raise CompileError("服务端没有配置 --cache-dir, 自定义采样的编译缓存放在 <cache-dir>/wasm")
-    path = os.path.join(G_dir, hashlib.sha256(code).hexdigest() + ".wasm")
+    prelude = open(PRELUDE, "rb").read()
+    path = os.path.join(G_dir, hashlib.sha256(prelude + b"\0" + code).hexdigest() + ".wasm")
     if os.path.isfile(path):
         return open(path, "rb").read()
     if G_image is None or not os.path.isfile(G_image):
         raise CompileError(f"服务端没有自定义采样的编译镜像 (--sampler-rootfs {G_image})")
-    prelude = open(PRELUDE, "rb").read()
     os.makedirs(G_dir, exist_ok=True)
     tmp = os.path.join(G_tmp, f"qwen_wasm_{os.getpid()}_{uuid.uuid4().hex}")
     os.makedirs(tmp)

@@ -1073,7 +1073,7 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
         if (S.wasm_loaded && !S.wasm) WasmSampler::unload(sq);
         S.wasm_loaded = S.wasm;
         S.think_req = thinking;
-        if (S.wasm && !WasmSampler::load(sq, wasm, n_wasm, cdata, n_cdata, thinking)) { // 新实例 + sampler_init; 失败则不 prefill, 直接以 done 4 结束 (没有 token)
+        if (S.wasm && !WasmSampler::load(sq, wasm, n_wasm, cdata, n_cdata, thinking, max_new)) { // 新实例 + sampler_init; 失败则不 prefill, 直接以 done 4 结束 (没有 token)
             snprintf(S.err, sizeof(S.err), "%s", WasmSampler::error(sq));
             fprintf(stderr, "❌ 槽 %d 自定义采样模块加载失败: %s\n", sq, S.err);
             S.wasm = S.wasm_loaded = 0;
@@ -1131,8 +1131,15 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
         if (tok >= 0) S.out[0] = tok;
         S.n_out.store(tok >= 0);
         int fin = tok < 0 ? 4 : 0; // 4: 自定义采样出错
-        for (int i = 0; i < n_stop; i++) fin |= tok == stop[i];
-        if (!fin && (max_new <= 1 || S.n_past >= G_max_ctx)) fin = 2;
+        const char* pe = tok >= 0 && S.wasm ? WasmSampler::pending_error(sq) : nullptr; // 输出超额被截断: 本 token 照常返回, 之后以出错结束
+        if (pe) {
+            snprintf(S.err, sizeof(S.err), "%s", pe);
+            fin = 4;
+        }
+        if (!fin) {
+            for (int i = 0; i < n_stop; i++) fin |= tok == stop[i];
+            if (!fin && (max_new <= 1 || S.n_past >= G_max_ctx)) fin = 2;
+        }
         S.c_final = fin == 1 && tok == IM_END && P && P->out_on && S.n_past < G_max_ctx; // 第一个 token 就是 <|im_end|>: 交给 decode 循环算完它再结束
         if (S.c_final) fin = 0;
         if (fin) out_abort(sq);
@@ -1173,6 +1180,10 @@ int qwen_next(int sq, int* buf, int cap) { // 引擎模式: 等槽 sq 的新 tok
 }
 
 const char* qwen_slot_error(int sq) { return G_slots[sq].err; } // 引擎模式, 请求结束 (qwen_next 返回 0) 之后: 非空表示出错 (自定义采样), 内容是原因
+
+int64_t qwen_wasm_out(int sq, int idx, uint8_t* dst) { // 自定义采样的输出: 第 idx 次调用 (0 是 sampler_init, i+1 是第 i 个 token), 返回字节数并拷到 dst (容量至少 4MB); 还没产生返回 -1
+    return WasmSampler::out_get(sq, (uint32_t)idx, dst);
+}
 
 void qwen_cancel(int sq) { G_slots[sq].cancel.store(1); } // 引擎模式: 让 decode 循环结束槽 sq, 之后仍要用 qwen_next 读到 0 才能复用该槽
 
@@ -1242,6 +1253,12 @@ void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线�
             S.think = S.think && tok != THINK_END;
             S.out[n] = tok;
             S.n_out.store(n + 1);
+            const char* pe = S.wasm ? WasmSampler::pending_error(slots[b]) : nullptr; // 输出超额被截断: 本 token 照常返回, 之后以出错结束
+            if (pe) {
+                snprintf(S.err, sizeof(S.err), "%s", pe);
+                finish(S, 4);
+                continue;
+            }
             bool stop = false;
             for (int i = 0; i < S.n_stop; i++) stop |= tok == S.stop[i];
             if (stop && tok == IM_END && S.cp && S.cp->out_on && S.n_past < G_max_ctx) S.c_final = 1; // 下一步算完 <|im_end|> 再结束

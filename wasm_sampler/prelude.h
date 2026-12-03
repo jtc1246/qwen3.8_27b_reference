@@ -54,19 +54,33 @@ inline float qs_half_to_float(uint16_t h) { // IEEE fp16 -> float (含非规格�
     return __builtin_bit_cast(float, f);
 }
 
+const int QS_OUT_CAP = 4 << 20; // 自定义输出缓冲 4MB (额度之外的硬上限)
+
 // 用户实现:
 // sampler_init: 每个请求开始时调用一次; is_thinking_mode: 本次是否开了 thinking (生成从思考中开始); custom_data: 请求的 sampler_data (base64 解码后), 没有时为 nullptr / 0, 整个请求内有效
-// sample: 每步调用一次, data 是本步的 QS_VOCAB 个 logits (fp16 二进制, 小端), 返回本步的 token
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len);
-int sample(void* data);
+// sample: 每步调用一次, data 是本步的 QS_VOCAB 个 logits (float32 原始输出, 小端), 返回本步的 token
+// out / out_len: 自定义输出 (二进制, 服务端 base64 返回给客户端): 往 out 写数据并把字节数写进 out_len (每次调用前被清零, 不写就是没有输出)
+// 额度: sampler_init 1MB, 之后每个 token 2*(QS_VOCAB+1000) 字节, 没用完的累积; 单次写入超过剩余额度或 4MB 缓冲, 本请求报错
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
+int sample(void* data, void* out, int& out_len);
 
-uint16_t qs_logits[QS_VOCAB];
+float qs_logits[QS_VOCAB];
+uint8_t qs_output[QS_OUT_CAP];
+int qs_output_len;
 
 extern "C" {
-__attribute__((export_name("qs_logits_ptr"))) uint16_t* qs_logits_ptr() { return qs_logits; }
+__attribute__((export_name("qs_logits_ptr"))) float* qs_logits_ptr() { return qs_logits; }
+__attribute__((export_name("qs_output_ptr"))) uint8_t* qs_output_ptr() { return qs_output; }
+__attribute__((export_name("qs_output_len_ptr"))) int* qs_output_len_ptr() { return &qs_output_len; }
 __attribute__((export_name("qs_alloc"))) void* qs_alloc(uint32_t n) { return malloc(n); } // 服务端用它在线性内存里放 custom_data
-__attribute__((export_name("qs_init"))) void qs_init(int thinking, void* p, uint64_t n) { sampler_init(thinking != 0, p, n); }
-__attribute__((export_name("qs_sample"))) int qs_sample() { return sample(qs_logits); }
+__attribute__((export_name("qs_init"))) void qs_init(int thinking, void* p, uint64_t n) {
+    qs_output_len = 0; // 每次调用前清零, 不残留上一次的
+    sampler_init(thinking != 0, p, n, qs_output, qs_output_len);
+}
+__attribute__((export_name("qs_sample"))) int qs_sample() {
+    qs_output_len = 0;
+    return sample(qs_logits, qs_output, qs_output_len);
+}
 }
 
 #endif

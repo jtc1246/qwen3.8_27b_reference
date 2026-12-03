@@ -432,19 +432,23 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
     args = qwen.engine_args(p["ids"], embd, mask, pos3, seed=seed, max_new=G_args.ctx - len(p["ids"]), cache=p["cache"], wasm=p["wasm"], wasm_data=p["wasm_data"], thinking=p["thinking"], **p["sampling"]) # 拿到槽位前准备好, 之后不能再出错
     slot, ticket = G_pool.acquire(p["rid"])
     buf = (ctypes.c_int * 256)()
+    wbuf = ctypes.create_string_buffer(4 << 20) if p["wasm"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
     started, done = False, False
     try:
         t0 = time.time()
         qwen.engine_prefill(slot, ticket, args)
         started = True
+        if p["wasm"]:
+            p["wasm_init_out"] = qwen.engine_wasm_out(slot, 0, wbuf) # sampler_init 的输出 (加载失败时为 None, 此时也没有任何 token)
         t1, n = time.time(), 0
         log(f"ℹ️ {p['rid']} 槽 {slot}: 拿到槽位到第一个 token {t1 - t0:.2f}s (含等待前面的 prefill)")
         while True:
             toks = qwen.engine_next(slot, buf)
             if not toks:
                 break
-            n += len(toks)
-            yield from toks
+            for tok in toks:
+                n += 1
+                yield tok, qwen.engine_wasm_out(slot, n, wbuf) if p["wasm"] else None # 第 i 个 token 是第 i+1 次调用
         done = True
         p["cache_stats"] = qwen.engine_cache_stats(slot) # 此时缓存已全部写完, 槽还没释放
         log(f"ℹ️ {p['rid']} 槽 {slot}: 生成 {n} tokens, decode {time.time() - t1:.2f}s, {max(n - 1, 0) / max(time.time() - t1, 1e-9):.2f} tok/s, 缓存 (命中 / 写入 KV / 输入 state / 输出 state) {p['cache_stats']}")
@@ -459,7 +463,7 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
         G_pool.release(slot)
 
 
-def generate_tokens(p): # 生成器, 逐个返回 token id; cpu 在锁内执行, cuda 走引擎模式
+def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输出 bytes 或 None); cpu 在锁内执行, cuda 走引擎模式
     if len(p["ids"]) >= G_args.ctx:
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {G_args.ctx}")
     if G_args.type == "cuda":
@@ -468,7 +472,8 @@ def generate_tokens(p): # 生成器, 逐个返回 token id; cpu 在锁内执行,
     embd, mask, pos3 = run_vision(p)
     qwen.reset()
     qwen.seed(p["seed"] if p["seed"] is not None else random.getrandbits(63))
-    yield from qwen.generate(p["ids"], G_args.ctx - len(p["ids"]), embd=embd, embd_mask=mask, pos3=pos3, cache=p["cache"], thinking=p["thinking"], **p["sampling"])
+    for tok in qwen.generate(p["ids"], G_args.ctx - len(p["ids"]), embd=embd, embd_mask=mask, pos3=pos3, cache=p["cache"], thinking=p["thinking"], **p["sampling"]):
+        yield tok, None
     if p["cache"] is not None:
         p["cache_stats"] = qwen.cache_stats() # 缓存已全部写完
 
@@ -583,21 +588,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_normal(self, p, rid):
         dec = Decoder(p["thinking"])
-        n_out, last = 0, None
-        for tok in generate_tokens(p):
+        n_out, last, souts = 0, None, []
+        for tok, sout in generate_tokens(p):
             n_out += 1
             last = tok
             dec.push(tok)
+            if p["wasm"]:
+                souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
         save_output(dec)
         msg = {"role": "assistant", "content": dec.content}
         if p["thinking"]:
             msg["reasoning_content"] = dec.reasoning
-        self.send_json(200, {
+        resp = {
             "id": rid, "object": "chat.completion", "created": int(time.time()), "model": G_args.model_name,
             "choices": [{"index": 0, "message": msg, "finish_reason": "stop" if last in qwen.EOS_IDS else "length"}],
             "usage": make_usage(p, n_out),
-        })
+        }
+        if p["wasm"]: # 自定义采样的输出: init 一条 + 每 token 一条 (base64, 没写就是空串)
+            resp["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
+            resp["sampler_outputs"] = souts
+        self.send_json(200, resp)
 
     def handle_stream(self, p, rid):
         base = {"id": rid, "object": "chat.completion.chunk", "created": int(time.time()), "model": G_args.model_name}
@@ -606,11 +617,16 @@ class Handler(BaseHTTPRequestHandler):
         last, n_out = None, 0
         gen = generate_tokens(p)
         try:
-            for tok in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
+            for tok, sout in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
                 last = tok
                 n_out += 1
                 field, new = dec.push(tok)
-                self.write_sse({**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]})
+                chunk = {**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]}
+                if p["wasm"]: # 自定义采样的输出 (base64, 没写就是空串); init 的输出挂在第一个 token 上 (不人造多余的消息)
+                    chunk["sampler_output"] = base64.b64encode(sout or b"").decode()
+                    if n_out == 1:
+                        chunk["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
+                self.write_sse(chunk)
         finally:
             gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
             field, rest = dec.finish()

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # 自定义采样 (sampler_cpp + sampler_data, wasm) 的端到端测试 (标准库 + 仓库的 qwen_tok), 需要先启动带 --sampler-rootfs / --cache-dir 的 cuda server.py
-# 检查: custom_data 回放 (按给定 token 序列生成, 文本逐字节相同)、fp16 贪心与内置 temperature=0 对比、编译隔离 (读不到宿主文件)、运行出错 / 返回值不合法的报错、槽复用、并发
+# 检查: custom_data 回放 (按给定 token 序列生成, 文本逐字节相同)、f32 贪心与内置 temperature=0 对比、编译隔离 (读不到宿主文件)、运行出错 / 返回值不合法的报错、槽复用、并发
 import os, sys, json, time, base64, struct, argparse, threading, urllib.request, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -14,24 +14,24 @@ REPLAY = r"""
 // 回放: custom_data 是 int32 小端的 token 序列, 依次返回; 用完后返回最后一个 (由调用方放结束 token)
 const int* G_tok = nullptr;
 uint64_t G_n = 0, G_i = 0;
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) {
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_tok = (const int*)custom_data;
     G_n = custom_data_len / 4;
 }
-int sample(void* data) { return G_i < G_n ? G_tok[G_i++] : G_tok[G_n - 1]; }
+int sample(void* data, void* out, int& out_len) { return G_i < G_n ? G_tok[G_i++] : G_tok[G_n - 1]; }
 """
 GREEDY = r"""
-// 贪心: 可采样的 token 里取 fp16 logit 最大 (相同取 id 小的), 已生成的 token 先减 PP (与内置采样的 presence penalty 相同, 只减一次)
+// 贪心: 可采样的 token 里取 logit 最大 (相同取 id 小的), 已生成的 token 先减 PP (与内置采样的 presence penalty 相同, 只减一次)
 const float PP = %s;
 bool G_seen[QS_VOCAB], G_think = false;
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) { G_think = is_thinking_mode; }
-int sample(void* data) {
-    const uint16_t* h = (const uint16_t*)data;
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) { G_think = is_thinking_mode; }
+int sample(void* data, void* out, int& out_len) {
+    const float* h = (const float*)data;
     int best = -1;
     float bv = 0;
     for (int i = 0; i < QS_VOCAB; i++) {
         if (!qs_allowed(i, G_think)) continue;
-        float v = qs_half_to_float(h[i]) - (G_seen[i] ? PP : 0.0f);
+        float v = h[i] - (G_seen[i] ? PP : 0.0f);
         if (best < 0 || v > bv) best = i, bv = v;
     }
     G_seen[best] = true;
@@ -39,7 +39,7 @@ int sample(void* data) {
     return best;
 }
 """
-INIT0 = "void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) {}\n"
+INIT0 = "void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {}\n"
 
 
 def log(msg):
@@ -106,19 +106,19 @@ def test_replay(): # custom_data 里的 token 序列原样生成, 解码后与�
     ids = qwen_tok.encode(rs) + [THINK_END] + qwen_tok.encode(ct) + [IM_END]
     code, r = post({"messages": MSG, "enable_thinking": True, "sampler_cpp": REPLAY, "sampler_data": b64(toks(ids))}, stream=True)
     check(code == 200 and r["error"] is None and r["reasoning"] == rs and r["content"] == ct and r["finish"] == "stop", f"回放 (开 thinking, 流式): {r['reasoning']!r} / {r['content']!r}")
-    src = "bool G_ok = false;\nvoid sampler_init(bool t, void* p, uint64_t n) { G_ok = p == nullptr && n == 0; }\nint sample(void* data) { return G_ok ? QS_IM_END : -1; }\n" # 不满足时返回 -1, 请求报错
+    src = "bool G_ok = false;\nvoid sampler_init(bool t, void* p, uint64_t n, void* out, int& out_len) { G_ok = p == nullptr && n == 0; }\nint sample(void* data, void* out, int& out_len) { return G_ok ? QS_IM_END : -1; }\n" # 不满足时返回 -1, 请求报错
     code, r = post({"messages": MSG, "enable_thinking": False, "sampler_cpp": src})
     check(code == 200 and r["choices"][0]["message"]["content"] == "", "不带 sampler_data 时 sampler_init 收到 nullptr / 0")
 
 
-def test_greedy(): # fp16 贪心 vs 内置 temperature=0 (fp32): 只有 fp16 舍入后出现相同或倒序的 top logit 时才会不同
+def test_greedy(): # wasm f32 贪心 vs 内置 temperature=0: 两边都是同一份 f32 logits, 输出必须相同
     for think, pp in ((False, "1.5f"), (True, "0.0f")):
         base = {"messages": MSG, "enable_thinking": think}
         _, a = post({**base, "temperature": 0})
         _, b = post({**base, "sampler_cpp": GREEDY % pp})
         ma, mb = a["choices"][0]["message"], b["choices"][0]["message"]
         log(f"ℹ️ thinking={think}: 内置 {a['usage']['completion_tokens']} tokens, wasm {b['usage']['completion_tokens']} tokens, 正文 {mb['content'][-60:]!r}")
-        check(ma == mb, f"thinking={think}: wasm fp16 贪心与内置 temperature=0 输出相同")
+        check(ma == mb, f"thinking={think}: wasm f32 贪心与内置 temperature=0 输出相同")
 
 
 def test_top_k():
@@ -131,29 +131,29 @@ def test_top_k():
 
 
 def test_errors():
-    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data) { return x; }"}, "编译失败", "编译错误")
-    expect_400({"messages": MSG, "sampler_cpp": f'#include "{os.path.abspath(__file__)}"\n' + INIT0 + "int sample(void* data) { return 0; }"}, "file not found", "include 宿主机文件 (chroot 里不存在)")
-    expect_400({"messages": MSG, "sampler_cpp": "#include <cstdio>\n" + INIT0 + 'int sample(void* data) { printf("x"); return 0; }'}, "导入", "调用 WASI 函数")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data, void* out, int& out_len) { return x; }"}, "编译失败", "编译错误")
+    expect_400({"messages": MSG, "sampler_cpp": f'#include "{os.path.abspath(__file__)}"\n' + INIT0 + "int sample(void* data, void* out, int& out_len) { return 0; }"}, "file not found", "include 宿主机文件 (chroot 里不存在)")
+    expect_400({"messages": MSG, "sampler_cpp": "#include <cstdio>\n" + INIT0 + 'int sample(void* data, void* out, int& out_len) { printf("x"); return 0; }'}, "导入", "调用 WASI 函数")
     expect_400({"messages": MSG, "sampler_cpp": "//" + "x" * (1 << 20)}, "超过上限", "源码超过 1MB")
-    expect_400({"messages": MSG, "sampler_cpp": INIT0}, "缺少 int sample(void* data)", "没有 sample")
-    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(float* data) { return 0; }"}, "缺少 int sample(void* data)", "sample 参数类型不对")
-    expect_400({"messages": MSG, "sampler_cpp": "int sample(void* data) { return 0; }"}, "缺少 void sampler_init", "没有 sampler_init")
-    expect_400({"messages": MSG, "sampler_cpp": "void sampler_init(bool t, void* p, int n) {}\nint sample(void* data) { return 0; }"}, "缺少 void sampler_init", "sampler_init 参数类型不对")
-    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "float sample(void* data) { return 0; }"}, "返回值类型不对", "sample 返回值类型不对")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0}, "缺少 int sample(void* data", "没有 sample")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(float* data) { return 0; }"}, "缺少 int sample(void* data", "sample 参数类型不对")
+    expect_400({"messages": MSG, "sampler_cpp": "int sample(void* data, void* out, int& out_len) { return 0; }"}, "缺少 void sampler_init", "没有 sampler_init")
+    expect_400({"messages": MSG, "sampler_cpp": "void sampler_init(bool t, void* p, int n) {}\nint sample(void* data, void* out, int& out_len) { return 0; }"}, "缺少 void sampler_init", "sampler_init 参数类型不对")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "float sample(void* data, void* out, int& out_len) { return 0; }"}, "返回值类型不对", "sample 返回值类型不对")
     expect_400({"messages": MSG, "sampler_cpp": REPLAY, "sampler_data": b64(b"\0" * ((1 << 20) + 1))}, "超过上限", "sampler_data 超过 1MB")
     expect_400({"messages": MSG, "sampler_cpp": REPLAY, "sampler_data": "!!!"}, "base64", "sampler_data 不是 base64")
     expect_400({"messages": MSG, "sampler_data": "AAAA"}, "只能和 sampler_cpp 一起用", "只有 sampler_data")
-    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data) { volatile int x = 0; while (true) x = x + 1; }"}, "instruction limit exceeded", "sample 死循环")
-    expect_400({"messages": MSG, "sampler_cpp": "void sampler_init(bool t, void* p, uint64_t n) { while (true) {} }\nint sample(void* data) { return 0; }"}, "sampler_init 执行出错", "sampler_init 死循环")
-    expect_400({"messages": MSG, "sampler_cpp": "struct A { A() { while (true) {} } } G_a;\n" + INIT0 + "int sample(void* data) { return 0; }"}, "全局构造", "全局构造函数死循环")
-    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data) { return *(int*)0x7ffffff0; }"}, "out of bounds memory access", "越界访问")
-    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data) { return 248045; }"}, "不允许的 token 248045", "返回控制 token")
-    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data) { return QS_VOCAB; }"}, "不允许的 token 248320", "返回超出词表的 token")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data, void* out, int& out_len) { volatile int x = 0; while (true) x = x + 1; }"}, "instruction limit exceeded", "sample 死循环")
+    expect_400({"messages": MSG, "sampler_cpp": "void sampler_init(bool t, void* p, uint64_t n, void* out, int& out_len) { while (true) {} }\nint sample(void* data, void* out, int& out_len) { return 0; }"}, "sampler_init 执行出错", "sampler_init 死循环")
+    expect_400({"messages": MSG, "sampler_cpp": "struct A { A() { while (true) {} } } G_a;\n" + INIT0 + "int sample(void* data, void* out, int& out_len) { return 0; }"}, "全局构造", "全局构造函数死循环")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data, void* out, int& out_len) { return *(int*)0x7ffffff0; }"}, "out of bounds memory access", "越界访问")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data, void* out, int& out_len) { return 248045; }"}, "不允许的 token 248045", "返回控制 token")
+    expect_400({"messages": MSG, "sampler_cpp": INIT0 + "int sample(void* data, void* out, int& out_len) { return QS_VOCAB; }"}, "不允许的 token 248320", "返回超出词表的 token")
     expect_400({"messages": MSG, "sampler_cpp": REPLAY, "sampler_data": b64(toks([100, 101, END_OF_TEXT]))}, "已生成 2 个 token): sample 返回了不允许的 token 248044", "返回 endoftext")
-    expect_400({"messages": MSG, "enable_thinking": False, "sampler_cpp": INIT0 + "int sample(void* data) { return QS_THINK_END; }"}, "不是 thinking 模式", "非 thinking 模式返回思考结束 token")
+    expect_400({"messages": MSG, "enable_thinking": False, "sampler_cpp": INIT0 + "int sample(void* data, void* out, int& out_len) { return QS_THINK_END; }"}, "不是 thinking 模式", "非 thinking 模式返回思考结束 token")
     expect_400({"messages": MSG, "enable_thinking": True, "sampler_cpp": REPLAY, "sampler_data": b64(toks([100, THINK_END, 101, THINK_END]))}, "思考已经结束", "思考结束后再次返回思考结束 token")
     expect_400({"messages": MSG, "enable_thinking": True, "sampler_cpp": REPLAY, "sampler_data": b64(toks([100, 101, IM_END]))}, "已生成 2 个 token): sample 在思考还没结束时返回了 im_end", "思考中直接返回 im_end")
-    trap5 = "int G_n = 0;\n" + INIT0 + "int sample(void* data) { if (G_n == 5) __builtin_trap(); return 100 + G_n++; }"
+    trap5 = "int G_n = 0;\n" + INIT0 + "int sample(void* data, void* out, int& out_len) { if (G_n == 5) __builtin_trap(); return 100 + G_n++; }"
     expect_400({"messages": MSG, "sampler_cpp": trap5}, "已生成 5 个 token", "第 6 次 sample trap (非流式)")
     code, r = post({"messages": MSG, "sampler_cpp": trap5}, stream=True)
     check(code == 200 and r["n_chunks"] == 6 and r["error"] and "unreachable" in r["error"], f"第 6 次 sample trap (流式): role + 5 个 token chunk 后收到错误 {r['error']!r}")
@@ -178,7 +178,7 @@ def test_concurrent(): # 4 个请求同时: 2 个 wasm 回放 + 2 个内置 temp
 
 
 def test_parallel(): # 2 个慢的自定义采样同时跑: decode 时各槽的 wasm 并行执行, 总耗时应接近单个请求 (串行会接近 2 倍)
-    slow = REPLAY.replace("int sample(void* data) {", "int sample(void* data) {\n    for (volatile int i = 0; i < 10000000; i = i + 1) {}")
+    slow = REPLAY.replace("int sample(void* data, void* out, int& out_len) {", "int sample(void* data, void* out, int& out_len) {\n    for (volatile int i = 0; i < 10000000; i = i + 1) {}")
     body = {"messages": MSG, "enable_thinking": False, "sampler_cpp": slow, "sampler_data": b64(toks(qwen_tok.encode("并行" * 20) + [IM_END]))}
     post(body) # 先编译进缓存
     t0 = time.time()
@@ -195,7 +195,7 @@ def test_parallel(): # 2 个慢的自定义采样同时跑: decode 时各槽的 
 
 def test_long(): # 一直不返回结束 token: 生成到上下文用完, finish_reason 为 length
     t0 = time.time()
-    _, r = post({"messages": MSG, "enable_thinking": False, "sampler_cpp": INIT0 + "int sample(void* data) { return 100; }"})
+    _, r = post({"messages": MSG, "enable_thinking": False, "sampler_cpp": INIT0 + "int sample(void* data, void* out, int& out_len) { return 100; }"})
     u = r["usage"]
     check(r["choices"][0]["finish_reason"] == "length", f"不返回结束 token: 生成 {u['completion_tokens']} tokens (prompt {u['prompt_tokens']}, 合计 {u['total_tokens']}) 后 length 结束, {time.time() - t0:.1f}s")
 

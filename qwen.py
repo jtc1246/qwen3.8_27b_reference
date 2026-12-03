@@ -44,6 +44,8 @@ def load(gguf_path, backend="cpu", n_threads=16, device=0, max_ctx=32768, dec_sm
                                      ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64]
         lib.qwen_slot_error.argtypes = [ctypes.c_int]
         lib.qwen_slot_error.restype = ctypes.c_char_p
+        lib.qwen_wasm_out.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        lib.qwen_wasm_out.restype = ctypes.c_int64
         lib.qwen_cache_init.argtypes = [ctypes.c_char_p, ctypes.c_int]
         lib.qwen_cache_stats.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
         lib.qwen_next.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
@@ -240,6 +242,11 @@ def engine_cache_stats(slot): # 请求结束 (engine_next 读到空 list) 之后
 def engine_error(slot): # 请求结束 (engine_next 读到空 list) 之后、槽复用之前: 自定义采样出错的原因, 没出错为 None
     e = G_lib.qwen_slot_error(slot)
     return e.decode("utf-8", "replace") if e else None
+
+
+def engine_wasm_out(slot, idx, buf): # 自定义采样第 idx 次调用 (0 是 sampler_init, i+1 是第 i 个 token) 的输出 (bytes); buf: 至少 4MB 的 ctypes 缓冲; 该次调用的 token 已经从 engine_next 拿到时一定可用
+    n = G_lib.qwen_wasm_out(slot, idx, buf)
+    return bytes(buf[:n]) if n >= 0 else None
 
 
 def engine_cancel(slot): # 让 decode 循环停止该槽, 之后仍要 engine_next 读到空 list

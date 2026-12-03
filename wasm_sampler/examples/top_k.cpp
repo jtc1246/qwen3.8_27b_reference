@@ -18,17 +18,17 @@ uint64_t next_rand() { // splitmix64
     return z ^ (z >> 31);
 }
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len) {
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_think = is_thinking_mode;
     if (custom_data_len >= 8) memcpy(&G_rng, custom_data, 8);
 }
 
-int sample(void* data) {
-    const uint16_t* h = (const uint16_t*)data;
+int sample(void* data, void* out, int& out_len) {
+    const float* h = (const float*)data;
     int m = 0;
     for (int i = 0; i < QS_VOCAB; i++) {
         if (!qs_allowed(i, G_think)) continue;
-        G_l[i] = qs_half_to_float(h[i]) - (G_seen[i] ? PP : 0.0f);
+        G_l[i] = h[i] - (G_seen[i] ? PP : 0.0f);
         G_idx[m++] = i;
     }
     std::partial_sort(G_idx, G_idx + K, G_idx + m, [](int a, int b) { return G_l[a] > G_l[b]; });
