@@ -132,12 +132,19 @@ def tokdb_put(text, ids): # 已有同样的文本就覆盖
         G_tokdb.execute("INSERT OR REPLACE INTO output_tokens (key, tokens) VALUES (?, ?)", (hashlib.sha256(text.encode("utf-8")).digest(), b"".join(t.to_bytes(3, "little") for t in ids)))
 
 
-def save_output(dec): # 生成结束 (含客户端断开) 时把这次的输出存进输出 token 缓存: 开 thinking 时思考和正文各一行, 否则只有正文
+def save_output(dec, p): # 生成结束 (含客户端断开) 时把这次的输出存进输出 token 缓存: 开 thinking 时思考和正文各一行, 否则只有正文
+    # 续写时被续的字段存 已提交部分 + 生成部分 拼接的整体 (key 是拼接后的文本, token 是 prompt 里续写段用的 + 生成的), 将来回传完整内容可以逐 token 还原
     if G_tokdb is None:
         return
+    r_text, r_ids = dec.reasoning, dec.ids["reasoning_content"]
+    c_text, c_ids = dec.content, dec.ids["content"]
+    if p["cont"] == "reasoning":
+        r_text, r_ids = p["cont_text"] + r_text, p["cont_ids"] + r_ids
+    elif p["cont"] == "content":
+        c_text, c_ids = p["cont_text"] + c_text, p["cont_ids"] + c_ids
     if dec.thinking:
-        tokdb_put(dec.reasoning, dec.ids["reasoning_content"])
-    tokdb_put(dec.content, dec.ids["content"])
+        tokdb_put(r_text, r_ids)
+    tokdb_put(c_text, c_ids)
 
 
 def render_content(content, is_system): # 同模板的 render_content, 但不做 trim (正文原样): 返回片段列表, ("u", 字符串) 是正文, int 是控制 token id
@@ -159,10 +166,16 @@ def render_content(content, is_system): # 同模板的 render_content, 但不做
     return parts
 
 
-def build_tokens(msgs, enable_thinking, effort, grids): # 按 chat_template.jinja 的结构 (不含 tools) 直接拼 token, 但正文不 trim, 也不补模板为 trim 加的换行: 正文只用 qwen_tok.encode 按文本分词 (不可能产生控制 token), 控制 token 由这里按 id 插入; <|image_pad|> 按 grid 展开
+def build_tokens(msgs, enable_thinking, effort, grids, cont=None, cont_out=None): # 按 chat_template.jinja 的结构 (不含 tools) 直接拼 token, 但正文不 trim, 也不补模板为 trim 加的换行: 正文只用 qwen_tok.encode 按文本分词 (不可能产生控制 token), 控制 token 由这里按 id 插入; <|image_pad|> 按 grid 展开
     # 每段正文先查输出 token 缓存, 查到就直接用生成时的 token 序列 (不论在哪种消息里)
+    # cont: 续写 ("content" / "reasoning", build_prompt 算好): 结尾的 assistant 轮不闭合、不加生成提示, 模型从提交的内容往后继续
+    # cont_out: 续写时传入 dict, 返回被续字段的文本 (text) 和它在 prompt 里的 token (ids), 结束后与生成部分拼接存回输出 token 缓存
+    if cont_out is None:
+        cont_out = {}
     C = qwen_tok.CTL
     seq = [] # str: 结构文本, ("u", str): 正文, int: 控制 token
+    if cont is not None: # 续写时忽略 enable_thinking: 是否有 reasoning 指令按结尾 assistant 是否有 reasoning_content 推断 (与产生该轮的请求一致)
+        enable_thinking = isinstance(msgs[-1].get("reasoning_content"), str)
     ri = REASONING[effort if effort is not None else "xhigh"] if enable_thinking else None # None: 没有 reasoning 指令
     if msgs[0]["role"] == "system": # 有 system 消息就有 system 块, 内容原样 (不判断是否为空)
         seq += [C["<|im_start|>"], "system\n" + (ri + "\n\n" if ri is not None else "")] + render_content(msgs[0]["content"], True) + [C["<|im_end|>"], "\n"]
@@ -179,7 +192,19 @@ def build_tokens(msgs, enable_thinking, effort, grids): # 按 chat_template.jinj
             seq += [C["<|im_start|>"], "user\n"] + c + [C["<|im_end|>"], "\n"]
         elif m["role"] == "assistant": # 还原成当时的生成提示 + 模型原样生成的内容 (本服务返回的 reasoning_content / content 都是原样的)
             rc = m.get("reasoning_content")
-            if isinstance(rc, str): # 有 reasoning_content (不管是否为空) 就是开 thinking 的轮次: 生成提示到思考开始 token + "\n", 之后 (含思考结束 token 前后的换行) 都是模型生成的
+            if cont is not None and i == len(msgs) - 1: # 续写: 本轮不闭合, 从提交的内容往后继续生成; 格式同下面两种历史轮次, 只是截掉续写点之后的部分; 被续的字段合并成一个续写段 ("c")
+                if cont == "content":
+                    if any(not isinstance(x, tuple) for x in c):
+                        raise BadRequest("续写的 assistant content 只支持文本")
+                    cont_out["text"] = "".join(x[1] for x in c)
+                    if isinstance(rc, str):
+                        seq += [C["<|im_start|>"], "assistant\n", C["<think>"], "\n", ("u", rc), C["</think>"], ("c", cont_out["text"])]
+                    else: # 没有 reasoning_content: 非思考轮次
+                        seq += [C["<|im_start|>"], "assistant\n", C["<think>"], "\n\n", C["</think>"], "\n\n", ("c", cont_out["text"])]
+                else:
+                    cont_out["text"] = rc
+                    seq += [C["<|im_start|>"], "assistant\n", C["<think>"], "\n", ("c", rc)]
+            elif isinstance(rc, str): # 有 reasoning_content (不管是否为空) 就是开 thinking 的轮次: 生成提示到思考开始 token + "\n", 之后 (含思考结束 token 前后的换行) 都是模型生成的
                 seq += [C["<|im_start|>"], "assistant\n", C["<think>"], "\n", ("u", rc), C["</think>"]] + c + [C["<|im_end|>"], "\n"]
             else: # 没有 reasoning_content 字段: 不开 thinking 的轮次, 生成提示是 思考开始 "\n\n" 思考结束 "\n\n", 之后是正文
                 seq += [C["<|im_start|>"], "assistant\n", C["<think>"], "\n\n", C["</think>"], "\n\n"] + c + [C["<|im_end|>"], "\n"]
@@ -191,7 +216,8 @@ def build_tokens(msgs, enable_thinking, effort, grids): # 按 chat_template.jinj
                 seq += [C["<|im_end|>"], "\n"]
         else:
             raise BadRequest("Unexpected message role.")
-    seq += [C["<|im_start|>"], "assistant\n", C["<think>"]] + (["\n\n", C["</think>"], "\n\n"] if not enable_thinking else ["\n"])
+    if cont is None:
+        seq += [C["<|im_start|>"], "assistant\n", C["<think>"]] + (["\n\n", C["</think>"], "\n\n"] if not enable_thinking else ["\n"])
     ids, buf, gi, merge = [], [], 0, G_imgproc.merge_size ** 2
     for x in seq + [None]:
         if isinstance(x, str):
@@ -199,6 +225,11 @@ def build_tokens(msgs, enable_thinking, effort, grids): # 按 chat_template.jinj
             continue
         if isinstance(x, tuple): # 正文: 输出 token 缓存里有就用存下的 token 序列 (之前的文本先单独分词); 没有就和两边的结构文本一起整段分词
             hit = tokdb_get(x[1])
+            if x[0] == "c": # 续写段: 一定在开头切开单独分词 (与生成时的边界一致, 缓存里有就用生成时的 token), 记进 cont_out
+                cont_out["ids"] = hit if hit is not None else qwen_tok.encode(x[1])
+                ids += qwen_tok.encode("".join(buf)) + cont_out["ids"]
+                buf = []
+                continue
             if hit is None:
                 buf.append(x[1])
                 continue
@@ -334,11 +365,21 @@ def build_prompt(body): # 锁外执行: 解析消息、下载图片、拼 token 
         raise BadRequest("messages 不能为空")
     msgs, images, hashes = convert_messages(messages)
     enable_thinking, effort = thinking_options(body)
+    cont = None # 续写: 最后一条是 assistant 就一定是续写, 有 content (含空串) 从正文继续, 否则有 reasoning_content (含空串) 在思考内继续; 此时 enable_thinking 被忽略 (全貌由提交内容确定)
+    if msgs[-1]["role"] == "assistant":
+        if msgs[-1]["content"] is not None:
+            cont = "content"
+        elif "reasoning_content" in msgs[-1]:
+            cont = "reasoning"
+        else:
+            raise BadRequest("最后一条 assistant 消息没有 content 也没有 reasoning_content, 无法续写")
+        enable_thinking = cont == "reasoning" # is_thinking: 正文续写已过思考, 思考内续写从思考中继续
     out = None
     if images:
         size = {"longest_edge": G_args.max_image_pixels, "shortest_edge": 65536} if G_args.max_image_pixels > 0 else None
         out = G_imgproc(images=images, return_tensors="pt", **({"size": size} if size else {})) # pixel_values (patch 总数, 1536), image_grid_thw (n_img, 3)
-    ids = build_tokens(msgs, enable_thinking, effort, out["image_grid_thw"].tolist() if images else [])
+    cont_out = {}
+    ids = build_tokens(msgs, enable_thinking, effort, out["image_grid_thw"].tolist() if images else [], cont, cont_out)
     temp = body.get("temperature")
     sp = dict(SAMPLING[enable_thinking])
     if temp is not None:
@@ -372,7 +413,8 @@ def build_prompt(body): # 锁外执行: 解析消息、下载图片、拼 token 
         log(f"ℹ️ 自定义采样模块 {len(wasm)} 字节, 编译 (或读缓存) {time.time() - t0:.2f}s, sampler_data {len(wasm_data) if wasm_data else 0} 字节")
     elif body.get("sampler_data") is not None:
         raise BadRequest("sampler_data 只能和 sampler_cpp 一起用")
-    return {"ids": ids, "out": out, "hashes": hashes, "thinking": enable_thinking, "sampling": sp, "seed": seed, "n_images": len(images), "cache": cache, "cache_stats": (0, 0, 0, 0),
+    return {"ids": ids, "out": out, "hashes": hashes, "thinking": enable_thinking, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
+            "sampling": sp, "seed": seed, "n_images": len(images), "cache": cache, "cache_stats": (0, 0, 0, 0),
             "include_usage": bool(isinstance(so, dict) and so.get("include_usage")), "wasm": wasm, "wasm_data": wasm_data}
 
 
@@ -562,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         try:
             with G_lock if G_args.type != "cuda" else contextlib.nullcontext():
-                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, 图片 {p['n_images']}, thinking={p['thinking']}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
+                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, 图片 {p['n_images']}, thinking={p['thinking']}{', 续写 ' + p['cont'] if p['cont'] else ''}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
                 if stream:
                     self.handle_stream(p, rid)
                 else:
@@ -596,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             if p["wasm"]:
                 souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
-        save_output(dec)
+        save_output(dec, p)
         msg = {"role": "assistant", "content": dec.content}
         if p["thinking"]:
             msg["reasoning_content"] = dec.reasoning
@@ -630,7 +672,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
             field, rest = dec.finish()
-            save_output(dec) # 客户端断开时也存 (客户端可能保留了已收到的部分)
+            save_output(dec, p) # 客户端断开时也存 (客户端可能保留了已收到的部分)
         fin = {**base, "choices": [{"index": 0, "delta": {field: rest}, "finish_reason": "stop" if last in qwen.EOS_IDS else "length"}]} # rest: 截断时剩下的不完整字节 (U+FFFD), 一般为空串
         if p["include_usage"]: # OpenAI: stream_options.include_usage 时在 [DONE] 前单独发一个 choices 为空、带 usage 的 chunk
             self.write_sse(fin)

@@ -51,6 +51,7 @@ OpenAI 兼容服务 (单个后端)。
 - 按 chat_template.jinja 的结构 (不含 tools) 在 python 里直接拼 token 序列, 控制 token (im_start、im_end、思考开始 / 结束、图片开始 / 结束等) 只由结构代码按 id 插入, 消息正文 (content、文本 part、reasoning_content) 只用 `qwen_tok.encode` 按文本分词, 正文里任何字符串都只是普通文本, 不可能变成控制 token; 图片占位 token 按图片 grid 展开
 - 与官方模板的区别: 正文不做 trim (原样), 也不补模板为 trim 加的换行; 不做任何空字符串判断 (有 system 消息就有 system 块, 内容为空也一样; text part 必须有字符串 text, 否则 400)
 - 历史 assistant 消息还原成当时的生成提示 + 原样内容: 有 `reasoning_content` 字段 (字符串, 空串也算) 时是 [思考开始] `\n` + reasoning_content + [思考结束] + content, 否则是 [思考开始] `\n\n` [思考结束] `\n\n` + content。客户端原样回传本服务返回的内容时, 历史 assistant 段与生成时的 token 相同 (多轮能命中输出缓存点); 不回传 reasoning_content 时那一轮回复对不上 (当轮命中不到它), 但之后各轮的还原方式一致, 能用上前一轮写下的缓存点
+- **续写**: 最后一条消息是 assistant 时一定按续写处理, 按上面两种格式还原但不闭合 (不加 im_end 和新生成提示), 模型从提交的内容往后继续生成。有 `content` (含空串) 从正文继续 (is_thinking=false, 回复只有 `content`, 用非思考的默认采样参数); 没有 `content` 只有 `reasoning_content` (含空串) 在思考内继续 (is_thinking=true, 流程与正常生成相同); 两个 key 都没有报 400。此时 `enable_thinking` / none / minimal 被忽略, 是否带 reasoning 指令按结尾 assistant 有无 `reasoning_content` 推断 (与产生该轮的请求一致), effort 照常 (与原请求一致才能命中缓存)。被续的字段合并成一个续写段, 在开头单独切开分词 (与生成时的边界一致), 照常查输出 token 缓存 (查到就用生成时的 token); 结束后把 已提交部分+生成部分 拼接成整体存回输出 token 缓存。续写 prompt 没有结尾 im_end、不产生新缓存点, 前缀最多命中到上一条消息末尾; 但生成以 im_end 结束时写的输出缓存点覆盖 续写段+生成 整块, 将来回传完整内容可整体命中 (tests/test_continue.py, 并经 usage 实测验证)
 
 ### 3.5 前缀缓存和输出 token 缓存
 
