@@ -686,9 +686,9 @@ int qwen_eval(const int* tokens, int n, const float* embd, const uint8_t* embd_m
     return 0;
 }
 
-int qwen_sample(float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int think_ok) {
-    // 只在可采样的 token 里采样: 普通文本 token [0, N_TEXT), think_ok (开了 thinking 且还在思考中) 时加上思考结束 token, 否则加上 im_end (思考中不能直接结束); 其余控制 token 和输出层的填充位不参与
-    const int N_TEXT = 248044, THINK_END = 248069;
+int qwen_sample_spec(float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, const int* spec, int ns, int allow_text) {
+    // 可采样集合 = (allow_text 时) 普通文本 [0, N_TEXT) + spec 里的 ns 个特殊 token (调用方按思考 / 工具调用状态机给出); 其余控制 token 和输出层的填充位不参与
+    const int N_TEXT = 248044;
     float* l = G_work.data();
     memcpy(l, G_logits, VOCAB * sizeof(float));
     if (presence_penalty != 0 && hist) {
@@ -703,8 +703,9 @@ int qwen_sample(float temperature, int top_k, float top_p, float min_p, float pr
     }
     int* idx = G_idx.data();
     int m = 0; // 可采样的个数
-    for (int i = 0; i < VOCAB; i++)
-        if (i < N_TEXT || i == (think_ok ? THINK_END : IM_END)) idx[m++] = i;
+    if (allow_text)
+        for (int i = 0; i < N_TEXT; i++) idx[m++] = i;
+    for (int j = 0; j < ns; j++) idx[m++] = spec[j];
     if (temperature <= 0) return *std::max_element(idx, idx + m, [&](int a, int b) { return l[a] < l[b]; }); // 相同时取 id 小的, 与原来一致
     int n = (top_k > 0 && top_k < m) ? top_k : m;
     auto cmp = [&](int a, int b) { return l[a] > l[b]; };
@@ -737,6 +738,12 @@ int qwen_sample(float temperature, int top_k, float top_p, float min_p, float pr
         if (r <= 0) return idx[i];
     }
     return idx[keep - 1];
+}
+
+int qwen_sample(float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int think_ok) {
+    // 兼容入口: 思考中 (think_ok) 只加思考结束 token (思考中不能直接结束), 否则加 im_end
+    int spec[1] = {think_ok ? 248069 : 248046};
+    return qwen_sample_spec(temperature, top_k, top_p, min_p, presence_penalty, hist, n_hist, spec, 1, 1);
 }
 
 void qwen_seed(uint64_t seed) { G_rng = seed; }

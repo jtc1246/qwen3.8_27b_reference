@@ -39,7 +39,7 @@ uint16_t f2h(float f) { // float -> fp16 (RNE, 概率都在 [0,1], 不处理 inf
     return (uint16_t)(s | (e << 10) | r); // r 进位恰好进指数位, 对概率值安全
 }
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_think = is_thinking_mode;
     if (custom_data_len >= 4) memcpy(&G_limit, custom_data, 4);
     char* d = (char*)out;

@@ -18,7 +18,7 @@ uint64_t next_rand() { // splitmix64
     return z ^ (z >> 31);
 }
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_think = is_thinking_mode;
     if (custom_data_len >= 8) memcpy(&G_rng, custom_data, 8);
 }

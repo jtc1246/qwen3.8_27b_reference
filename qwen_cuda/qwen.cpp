@@ -115,6 +115,7 @@ struct Slot {
     std::atomic<int> cpend{0}, cpf{0}; // 前缀缓存: 未完成的写入数 / 其中 prompt 的; qwen_next 在 cpf 为 0 之前不返回 token, cpend 为 0 之前不返回结束
     int c_final = 0; // 1: 已采样到 <|im_end|>, decode 循环再算一步把它写进 KV/状态, 然后生成输出缓存点
     int think = 0; // 1: 开了 thinking 且还没采样到思考结束 token (此时才允许采样它)
+    int tools = 0, tcs = 0; // 本请求允许函数调用 / 工具调用结构状态: 0 正常, 1 调用内, 2 刚出 </tool_call>, 3 刚出换行
     Cache::Plan* cp = nullptr; // qwen_cache_init 之后才有
     int wasm = 0, wasm_loaded = 0, think_req = 0; // 本请求用自定义采样 (wasm) / 槽的 wasm 实例还在 (下个请求不用时卸载) / 本请求开了 thinking
     char err[512] = {}; // 本请求出错 (done 为 4) 的原因, 非空表示出错
@@ -921,9 +922,10 @@ int qwen_eval(const int* tokens, int n, const float* embd, const uint8_t* embd_m
 namespace {
 
 const int N_TEXT = 248044, THINK_END = 248069; // 普通文本 token 是 [0, N_TEXT) (BPE 词表), 之后是 33 个控制 token 和输出层的填充位
+const int TOOL_CALL = 248058, TOOL_CALL_END = 248059, NL_TOK = 198; // <tool_call> </tool_call> 和单个换行 (调用间的分隔)
 
-int sample_impl(const float* logits, Slot& S, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, uint64_t& rng, bool think_ok) { // 临时空间用槽 S 的
-    // 只在可采样的 token 里采样: 普通文本 token, think_ok (开了 thinking 且还在思考中) 时加上思考结束 token, 否则加上 im_end; 其余控制 token 和填充位不参与
+int sample_impl(const float* logits, Slot& S, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, uint64_t& rng, const int* spec, int ns, int allow_text) { // 临时空间用槽 S 的
+    // 可采样集合 = (allow_text 时) 普通文本 + spec 里的 ns 个特殊 token (调用方按思考 / 工具调用状态机给出); 其余控制 token 和填充位不参与
     const float* l = logits; // 只读; 有 presence penalty 时才拷贝一份再改
     if (presence_penalty != 0 && hist) {
         float* w = S.work;
@@ -938,15 +940,24 @@ int sample_impl(const float* logits, Slot& S, float temperature, int top_k, floa
         for (int i = 0; i < n_hist; i++)
             if (hist[i] >= 0 && hist[i] < VOCAB) S.seen[hist[i]] = 0;
     }
-    auto ok = [&](int i) { return i < N_TEXT || i == (think_ok ? THINK_END : IM_END); }; // 思考中只能先结束思考 (不能直接 im_end), 之后才能 im_end
+    auto ok = [&](int i) {
+        if (i < N_TEXT) return allow_text != 0;
+        for (int j = 0; j < ns; j++)
+            if (i == spec[j]) return true;
+        return false;
+    };
     if (temperature <= 0) { // 可采样的里面取最大 (相同时取 id 小的, 与 max_element 一致)
-        int best = 0;
-        for (int i = 1; i < VOCAB; i++)
-            if (ok(i) && l[i] > l[best]) best = i;
+        int best = allow_text ? 0 : spec[0];
+        if (allow_text)
+            for (int i = 1; i < VOCAB; i++)
+                if (ok(i) && l[i] > l[best]) best = i;
+        else
+            for (int j = 1; j < ns; j++)
+                if (l[spec[j]] > l[best]) best = spec[j];
         return best;
     }
     int* idx = S.idx;
-    int m = N_TEXT + 1; // 可采样的个数: 普通文本 + 思考结束 / im_end 二者之一
+    int m = (allow_text ? N_TEXT : 0) + ns; // 可采样的个数
     int n = (top_k > 0 && top_k < m) ? top_k : m;
     if (n <= 256) { // top_k 较小: 单遍扫描, 维护按 logit 降序的前 n 个 (多数元素只和当前第 n 大比较一次)
         int cnt = 0;
@@ -994,31 +1005,60 @@ int sample_impl(const float* logits, Slot& S, float temperature, int top_k, floa
     return idx[keep - 1];
 }
 
-int wasm_check(int sq, bool ok, int tok) { // 自定义采样的结果: 出错或返回值不合法时返回 -1, 原因写在 S.err
-    // 返回值只能是普通文本, 思考中的思考结束 token, 或不在思考中时的 im_end (与内置采样相同, endoftext 也不允许); 结束完全由用户决定 (没有长度限制, 直到上下文用完)
+int slot_spec(Slot& S, int* spec, int* allow_text) { // 当前可采样集合的特殊 token (返回个数), 普通文本是否允许写进 allow_text; 按思考与工具调用状态机
+    int ns = 0;
+    *allow_text = 1;
+    if (S.think) spec[ns++] = THINK_END;
+    else if (S.tcs == 0) {
+        spec[ns++] = IM_END;
+        if (S.tools) spec[ns++] = TOOL_CALL;
+    } else if (S.tcs == 1) spec[ns++] = TOOL_CALL_END; // 调用内: 文本直到 </tool_call>, 不能 im_end
+    else if (S.tcs == 2) {
+        spec[ns++] = IM_END; // 刚出 </tool_call>: 结束, 或换行后开下一个调用
+        spec[ns++] = NL_TOK;
+        *allow_text = 0;
+    } else {
+        spec[ns++] = TOOL_CALL; // 刚出换行: 只能开下一个调用
+        *allow_text = 0;
+    }
+    return ns;
+}
+
+void upd_state(Slot& S, int tok) { // 采样后的思考 / 工具调用状态转移
+    if (S.think) {
+        S.think = tok != THINK_END;
+        return;
+    }
+    if (tok == TOOL_CALL) S.tcs = 1;
+    else if (tok == TOOL_CALL_END) S.tcs = 2;
+    else if (S.tcs == 2) S.tcs = tok == NL_TOK ? 3 : 0;
+}
+
+int wasm_check(int sq, bool ok, int tok) { // 自定义采样的结果: 出错或返回值不在当前可采样集合 (与内置采样相同, 含思考与工具调用状态机) 时返回 -1, 原因写在 S.err
     Slot& S = G_slots[sq];
     if (!ok) {
         snprintf(S.err, sizeof(S.err), "%s", WasmSampler::error(sq));
         return -1;
     }
-    if (tok == IM_END && S.think) {
-        snprintf(S.err, sizeof(S.err), "sample 在思考还没结束时返回了 im_end %d (要先返回思考结束 token %d)", tok, THINK_END);
-        return -1;
-    }
-    if (tok == THINK_END && !S.think) {
-        snprintf(S.err, sizeof(S.err), "sample 返回了思考结束 token %d, 但本次%s", tok, S.think_req ? "思考已经结束" : "不是 thinking 模式");
-        return -1;
-    }
-    if (tok < 0 || !(tok < N_TEXT || tok == IM_END || tok == THINK_END)) {
-        snprintf(S.err, sizeof(S.err), "sample 返回了不允许的 token %d (只能是普通文本 [0, %d)、思考中的思考结束 token %d、思考结束后的 im_end %d)", tok, N_TEXT, THINK_END, IM_END);
-        return -1;
-    }
-    return tok;
+    int spec[2], at;
+    int ns = slot_spec(S, spec, &at);
+    if (tok >= 0 && tok < N_TEXT && at) return tok;
+    for (int j = 0; j < ns; j++)
+        if (tok == spec[j]) return tok;
+    char lst[64];
+    int o = 0;
+    for (int j = 0; j < ns; j++) o += snprintf(lst + o, sizeof(lst) - o, "%s%d", j ? " / " : "", spec[j]);
+    snprintf(S.err, sizeof(S.err), "sample 返回了不允许的 token %d (当前位置只允许%s特殊 token %s)", tok, at ? "普通文本 [0, 248044) 和" : "", lst);
+    return -1;
 }
 
 int sample_slot(int sq, const float* logits, const int* hist, int n_hist) { // 引擎模式: 本请求有自定义采样时调 wasm (在该槽的 worker 线程里), 否则 sample_impl; 失败返回 -1, 原因写在 S.err
     Slot& S = G_slots[sq];
-    if (!S.wasm) return sample_impl(logits, S, S.temp, S.top_k, S.top_p, S.min_p, S.pp, hist, n_hist, S.rng, S.think);
+    if (!S.wasm) {
+        int spec[2], at;
+        int ns = slot_spec(S, spec, &at);
+        return sample_impl(logits, S, S.temp, S.top_k, S.top_p, S.min_p, S.pp, hist, n_hist, S.rng, spec, ns, at);
+    }
     WasmSampler::sample_post(sq, logits);
     int tok = -1;
     bool ok = WasmSampler::sample_wait(sq, tok);
@@ -1030,7 +1070,12 @@ int sample_slot(int sq, const float* logits, const int* hist, int n_hist) { // �
 extern "C" {
 
 int qwen_sample(float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int think_ok) { // 直接模式: 从最近一次 qwen_eval 的 logits 采样; think_ok: 开了 thinking 且还在思考中 (允许采样思考结束 token)
-    return sample_impl(G_cur_logits, G_slots[0], temperature, top_k, top_p, min_p, presence_penalty, hist, n_hist, G_rng, think_ok);
+    int spec[1] = {think_ok ? THINK_END : IM_END};
+    return sample_impl(G_cur_logits, G_slots[0], temperature, top_k, top_p, min_p, presence_penalty, hist, n_hist, G_rng, spec, 1, 1);
+}
+
+int qwen_sample_spec(float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, const int* spec, int ns, int allow_text) { // 直接模式: 可采样集合由调用方给出
+    return sample_impl(G_cur_logits, G_slots[0], temperature, top_k, top_p, min_p, presence_penalty, hist, n_hist, G_rng, spec, ns, allow_text);
 }
 
 void qwen_seed(uint64_t seed) { G_rng = seed; } // 直接模式
@@ -1051,7 +1096,7 @@ float* qwen_hidden() { // [65][5120], 0 是 embedding, i 是第 i 层输出, 都
 }
 
 int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd, const uint8_t* embd_mask, const int* pos3, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int max_new, const int* stop, int n_stop,
-                 int n_pts, const int* pts_pos, const uint8_t* pts_hash, const uint8_t* pts_key, const int* pts_role, const uint8_t* tail, int n_tail, int tail_role, int thinking, const uint8_t* wasm, int n_wasm, const uint8_t* cdata, uint64_t n_cdata) {
+                 int n_pts, const int* pts_pos, const uint8_t* pts_hash, const uint8_t* pts_key, const int* pts_role, const uint8_t* tail, int n_tail, int tail_role, int thinking, int tools, const uint8_t* wasm, int n_wasm, const uint8_t* cdata, uint64_t n_cdata) {
     // wasm: 自定义采样模块 (n_wasm 字节, 0 表示用内置采样, 此时采样参数和 seed 不起作用), cdata: 交给 sampler_init 的 custom_data; 加载或采样失败时本请求以 done 4 结束, 原因见 qwen_slot_error
     // thinking: 本次开了 thinking (生成从思考中开始), 采样到思考结束 token 之前允许采样它, 之后不允许
     // 引擎模式: 按 ticket 顺序 (FIFO, 从 0 开始连续) 等前面的输入算完, 在调用线程上 prefill 槽 sq, 采样出第一个 token 后交给 decode 循环; 0 成功
@@ -1073,7 +1118,7 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
         if (S.wasm_loaded && !S.wasm) WasmSampler::unload(sq);
         S.wasm_loaded = S.wasm;
         S.think_req = thinking;
-        if (S.wasm && !WasmSampler::load(sq, wasm, n_wasm, cdata, n_cdata, thinking, max_new)) { // 新实例 + sampler_init; 失败则不 prefill, 直接以 done 4 结束 (没有 token)
+        if (S.wasm && !WasmSampler::load(sq, wasm, n_wasm, cdata, n_cdata, thinking, tools, max_new)) { // 新实例 + sampler_init; 失败则不 prefill, 直接以 done 4 结束 (没有 token)
             snprintf(S.err, sizeof(S.err), "%s", WasmSampler::error(sq));
             fprintf(stderr, "❌ 槽 %d 自定义采样模块加载失败: %s\n", sq, S.err);
             S.wasm = S.wasm_loaded = 0;
@@ -1126,8 +1171,10 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
             P->out_off = 0, P->n_segs = 0, P->out_id = Cache::G_out_seq.fetch_add(1);
         }
         S.think = thinking;
+        S.tools = tools;
+        S.tcs = 0;
         int tok = sample_slot(sq, G_logits, nullptr, 0);
-        S.think = S.think && tok != THINK_END;
+        if (tok >= 0) upd_state(S, tok);
         if (tok >= 0) S.out[0] = tok;
         S.n_out.store(tok >= 0);
         int fin = tok < 0 ? 4 : 0; // 4: 自定义采样出错
@@ -1250,7 +1297,7 @@ void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线�
                 finish(S, 4);
                 continue;
             }
-            S.think = S.think && tok != THINK_END;
+            upd_state(S, tok);
             S.out[n] = tok;
             S.n_out.store(n + 1);
             const char* pe = S.wasm ? WasmSampler::pending_error(slots[b]) : nullptr; // 输出超额被截断: 本 token 照常返回, 之后以出错结束

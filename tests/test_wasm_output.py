@@ -43,7 +43,7 @@ DUMP = open(f'{ROOT}/wasm_sampler/examples/dump_probs.cpp').read()
 GREEDY_NOOUT = '''
 bool G_think = false;
 int G_n = 0;
-void sampler_init(bool t, void* d, uint64_t n, void* out, int& out_len) { G_think = t; }
+void sampler_init(bool t, bool tc, void* d, uint64_t n, void* out, int& out_len) { G_think = t; }
 int sample(void* data, void* out, int& out_len) {
     if (++G_n >= 6) return G_think ? QS_THINK_END : QS_IM_END;
     const float* h = (const float*)data;
@@ -55,7 +55,7 @@ int sample(void* data, void* out, int& out_len) {
 QUOTA_ACC = ''' // 前 4 步无输出, 第 5 步用累积额度写 1.5MB (单 token 额度不够, 累积够), 第 6 步结束
 #include <cstring>
 int G_n = 0;
-void sampler_init(bool t, void* d, uint64_t n, void* out, int& out_len) {}
+void sampler_init(bool t, bool tc, void* d, uint64_t n, void* out, int& out_len) {}
 int sample(void* data, void* out, int& out_len) {
     G_n++;
     if (G_n == 5) { memset(out, 0x5A, 1500000); out_len = 1500000; }
@@ -68,12 +68,12 @@ int sample(void* data, void* out, int& out_len) {
 '''
 INIT_OVER = ''' // init 写 2MB, 超过 1MB 初始额度 -> 加载失败 400
 #include <cstring>
-void sampler_init(bool t, void* d, uint64_t n, void* out, int& out_len) { memset(out, 1, 2 << 20); out_len = 2 << 20; }
+void sampler_init(bool t, bool tc, void* d, uint64_t n, void* out, int& out_len) { memset(out, 1, 2 << 20); out_len = 2 << 20; }
 int sample(void* data, void* out, int& out_len) { return QS_IM_END; }
 '''
 LEN_OVER_BUF = ''' // 第 3 步把 out_len 写成 5MB (超过 4MB 缓冲) -> 该 token 报错, 前面的保留
 int G_n = 0;
-void sampler_init(bool t, void* d, uint64_t n, void* out, int& out_len) {}
+void sampler_init(bool t, bool tc, void* d, uint64_t n, void* out, int& out_len) {}
 int sample(void* data, void* out, int& out_len) {
     G_n++;
     if (G_n == 3) { out_len = 5 << 20; return 1; }
@@ -87,7 +87,7 @@ int sample(void* data, void* out, int& out_len) {
 QUOTA_TRUNC = ''' // 第 3 步写满 4MB (不超缓冲但超当时剩余额度): token 照常返回, 输出截断到额度, 之后报错
 #include <cstring>
 int G_n = 0;
-void sampler_init(bool t, void* d, uint64_t n, void* out, int& out_len) {}
+void sampler_init(bool t, bool tc, void* d, uint64_t n, void* out, int& out_len) {}
 int sample(void* data, void* out, int& out_len) {
     G_n++;
     const float* h = (const float*)data;

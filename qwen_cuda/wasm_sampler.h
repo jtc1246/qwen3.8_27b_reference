@@ -2,7 +2,7 @@
 #define QWEN_CUDA_WASM_SAMPLER_H
 
 // 自定义采样: 请求带来的 wasm (用户 C++ 代码由 server 编译, 接口见 wasm_sampler/prelude.h) 在 WAMR 解释器里执行, 每个请求一个新实例
-// 实例的生命周期: 加载 -> _initialize (全局构造) -> sampler_init(is_thinking, custom_data, len) 一次 -> 每步 sample(fp16 logits) 一次; 下一个请求前卸载
+// 实例的生命周期: 加载 -> _initialize (全局构造) -> sampler_init(is_thinking, is_tool_call, custom_data, len) 一次 -> 每步 sample(fp16 logits) 一次; 下一个请求前卸载
 // 每个槽一个 worker 线程 (本 so 创建的 musl 线程), 该槽的 WAMR 调用都在它里面执行: 调用方 (prefill / decode) 是 python 的 glibc 线程, 不能用 musl 的 malloc / errno / 锁
 // 调用方把任务写进槽的 Job, futex 唤醒 worker; 采样可以先提交再等 (decode 时各槽的 wasm 并行执行); 不同槽的实例互不相关, WAMR 内存池分配有锁
 // 第一次加载模块时才初始化 WAMR 和启动线程, 不用自定义采样就不占任何资源; 编译时没有 WAMR (QWEN_WAMR 未定义) 时接口照常存在, 加载直接报错
@@ -38,7 +38,7 @@ struct Job {
     uint32_t n_wasm = 0;
     const uint8_t* cdata = nullptr; // op 1: custom_data, 复制进线性内存
     uint64_t n_cdata = 0;
-    int thinking = 0; // op 1
+    int thinking = 0, tools = 0; // op 1
     const float* logits = nullptr; // op 2: [VOCAB] fp32, 转成 fp16 交给 sample
     int ret = 0; // op 2: sample 的返回值
     bool ok = false; // 是否成功, 失败时 err 是原因
@@ -200,7 +200,7 @@ bool load(Job& J) {
     wasm_function_inst_t f_out = func(J, "qs_output_ptr"), f_outlen = func(J, "qs_output_len_ptr");
     J.f_sample = func(J, "qs_sample");
     if (!f_ptr || !f_alloc || !f_init || !f_out || !f_outlen || !J.f_sample) return false;
-    wasm_val_t r[1], a[3];
+    wasm_val_t r[1], a[4];
     if (!call(J, f_ptr, 0, nullptr, r, "qs_logits_ptr")) return false;
     J.a_logits = (uint32_t)r[0].of.i32;
     if (!check_addr(J, J.a_logits, (uint64_t)VOCAB * 4, "logits 缓冲")) return false;
@@ -227,9 +227,10 @@ bool load(Job& J) {
         memcpy(wasm_runtime_addr_app_to_native(J.inst, a_data), J.cdata, J.n_cdata);
     }
     a[0].kind = WASM_I32, a[0].of.i32 = J.thinking;
-    a[1].kind = WASM_I32, a[1].of.i32 = (int32_t)a_data; // 没有 custom_data 时为 0 (nullptr)
-    a[2].kind = WASM_I64, a[2].of.i64 = (int64_t)J.n_cdata;
-    if (!call(J, f_init, 3, a, nullptr, "sampler_init")) return false;
+    a[1].kind = WASM_I32, a[1].of.i32 = J.tools;
+    a[2].kind = WASM_I32, a[2].of.i32 = (int32_t)a_data; // 没有 custom_data 时为 0 (nullptr)
+    a[3].kind = WASM_I64, a[3].of.i64 = (int64_t)J.n_cdata;
+    if (!call(J, f_init, 4, a, nullptr, "sampler_init")) return false;
     return collect_out(J, "sampler_init", true);
 }
 
@@ -317,13 +318,13 @@ bool wait(int sq) { // 等槽 sq 最近一次提交的任务做完
 
 } // namespace WasmSamplerInternal
 
-bool load(int sq, const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking, int max_new) { // 新实例 + sampler_init; 失败时 error(sq) 是原因; max_new 决定输出 store 的预留 (总额度上限)
+bool load(int sq, const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking, bool tools, int max_new) { // 新实例 + sampler_init; 失败时 error(sq) 是原因; max_new 决定输出 store 的预留 (总额度上限)
     Job& J = G_jobs[sq];
     if (!WasmSamplerInternal::start()) {
         snprintf(J.err, sizeof(J.err), "wasm 运行时不可用: %s", G_init_err);
         return false;
     }
-    J.wasm = wasm, J.n_wasm = n, J.cdata = cdata, J.n_cdata = n_cdata, J.thinking = thinking;
+    J.wasm = wasm, J.n_wasm = n, J.cdata = cdata, J.n_cdata = n_cdata, J.thinking = thinking, J.tools = tools;
     J.out_reserve = QUOTA_INIT + ((uint64_t)max_new + 2) * QUOTA_TOK;
     J.max_calls = (uint32_t)max_new + 4;
     WasmSamplerInternal::post(sq, 1);
@@ -365,7 +366,7 @@ const char* error(int sq) { return G_jobs[sq].err; }
 
 char G_err[MAXS][128];
 
-bool load(int sq, const uint8_t*, uint32_t, const uint8_t*, uint64_t, bool, int) {
+bool load(int sq, const uint8_t*, uint32_t, const uint8_t*, uint64_t, bool, bool, int) {
     snprintf(G_err[sq], sizeof(G_err[sq]), "本 so 编译时没有 WAMR (未设置 WAMR_DIR), 不支持自定义采样");
     return false;
 }

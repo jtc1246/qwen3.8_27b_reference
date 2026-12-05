@@ -10,6 +10,7 @@ LIBS = {"cpu": "qwen_cpu/cmake_build/libqwen.so", "cuda": "qwen_cuda/cmake_build
 CACHE_BACKENDS = ("cpu", "cuda") # 支持前缀缓存 (qwen_cache_init) 的后端
 EOS_IDS = (248046, 248044) # <|im_end|>, <|endoftext|>
 IM_START, IM_END, IMAGE_TOKEN, THINK_END = 248045, 248046, 248056, 248069
+TOOL_CALL, TOOL_CALL_END, NL = 248058, 248059, 198 # 函数调用的结构 token 和调用间的单换行 token
 G_lib = None
 G_backend = None
 
@@ -31,6 +32,7 @@ def load(gguf_path, backend="cpu", n_threads=16, device=0, max_ctx=32768, dec_sm
     lib.qwen_init.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     lib.qwen_eval.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     lib.qwen_sample.argtypes = [ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+    lib.qwen_sample_spec.argtypes = [ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
     lib.qwen_seed.argtypes = [ctypes.c_uint64]
     lib.qwen_logits.restype = ctypes.POINTER(ctypes.c_float)
     lib.qwen_hidden.restype = ctypes.POINTER(ctypes.c_float)
@@ -41,7 +43,7 @@ def load(gguf_path, backend="cpu", n_threads=16, device=0, max_ctx=32768, dec_sm
         lib.qwen_cache_finish.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
     if backend == "cuda":
         lib.qwen_prefill.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
-                                     ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64]
+                                     ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64]
         lib.qwen_slot_error.argtypes = [ctypes.c_int]
         lib.qwen_slot_error.restype = ctypes.c_char_p
         lib.qwen_wasm_out.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
@@ -79,6 +81,14 @@ def sample(temperature=1.0, top_k=20, top_p=0.95, min_p=0.0, presence_penalty=0.
     hist = hist or []
     arr = (ctypes.c_int * max(1, len(hist)))(*hist)
     return G_lib.qwen_sample(temperature, top_k, top_p, min_p, presence_penalty, arr, len(hist), int(think_ok))
+
+
+def sample_spec(temperature=1.0, top_k=20, top_p=0.95, min_p=0.0, presence_penalty=0.0, hist=None, *, spec, allow_text):
+    # 可采样集合 = (allow_text 时) 普通文本 + spec 里的特殊 token (思考 / 工具调用状态机, 见 generate)
+    hist = hist or []
+    arr = (ctypes.c_int * max(1, len(hist)))(*hist)
+    sp = (ctypes.c_int * len(spec))(*spec)
+    return G_lib.qwen_sample_spec(temperature, top_k, top_p, min_p, presence_penalty, arr, len(hist), sp, len(spec), int(allow_text))
 
 
 def logits():
@@ -119,9 +129,10 @@ def cache_stats(): # 直接模式 (cpu), 生成结束之后: 同 engine_cache_st
     return tuple(out)
 
 
-def generate(prompt_tokens, max_new_tokens=512, stop_ids=EOS_IDS, embd=None, embd_mask=None, pos3=None, cache=None, *, thinking, **sample_kwargs):
+def generate(prompt_tokens, max_new_tokens=512, stop_ids=EOS_IDS, embd=None, embd_mask=None, pos3=None, cache=None, tools=False, *, thinking, **sample_kwargs):
     # 生成器: 逐个返回新 token id; 调用方负责在新对话前 reset(); embd/embd_mask/pos3 含义同 eval_tokens
     # thinking: prompt 是否开了 thinking (生成从思考中开始): 采样到思考结束 token 之前允许采样它, 之后不允许
+    # tools: 允许函数调用: 思考结束后可采样 <tool_call>, 调用内只放行文本和 </tool_call>, 之后只能 im_end 或 换行+<tool_call> (状态机)
     # cache: cache_plan 的返回值 (只有 cpu), 用 prefill_cached 代替 eval_tokens; 结束 (含中途关闭) 时 qwen_cache_finish: 以 im_end 结束则写输出缓存点, 否则丢掉, 返回前已写完
     t0 = time.time()
     hit = 0
@@ -131,11 +142,28 @@ def generate(prompt_tokens, max_new_tokens=512, stop_ids=EOS_IDS, embd=None, emb
         hit = prefill_cached(prompt_tokens, embd, embd_mask, pos3, cache)
     t1 = time.time()
     log(f"ℹ️ prefill {len(prompt_tokens)} tokens (缓存命中 {hit}, 计算 {len(prompt_tokens) - hit}), {t1 - t0:.2f}s, {(len(prompt_tokens) - hit) / (t1 - t0):.2f} tok/s")
-    out, ended, in_think = [], False, thinking
+    out, ended, in_think, tcs = [], False, thinking, 0 # tcs: 工具调用结构状态 (0 正常, 1 调用内, 2 刚出 </tool_call>, 3 刚出换行)
     try:
         for _ in range(max_new_tokens):
-            tok = sample(hist=out, think_ok=in_think, **sample_kwargs)
-            in_think = in_think and tok != THINK_END
+            if in_think:
+                spec, at = [THINK_END], 1
+            elif tcs == 0:
+                spec, at = ([IM_END, TOOL_CALL] if tools else [IM_END]), 1
+            elif tcs == 1:
+                spec, at = [TOOL_CALL_END], 1
+            elif tcs == 2:
+                spec, at = [IM_END, NL], 0 # 刚出 </tool_call>: 结束, 或换行后开下一个调用
+            else:
+                spec, at = [TOOL_CALL], 0
+            tok = sample_spec(hist=out, spec=spec, allow_text=at, **sample_kwargs)
+            if in_think:
+                in_think = tok != THINK_END
+            elif tok == TOOL_CALL:
+                tcs = 1
+            elif tok == TOOL_CALL_END:
+                tcs = 2
+            elif tcs == 2:
+                tcs = 3 if tok == NL else 0
             out.append(tok)
             ended = tok in stop_ids
             yield tok
@@ -205,7 +233,7 @@ def cache_plan(ids, images=()):
     return pos, b"".join(hs), b"".join(ks), roles, ser(s, n), role(s, n)
 
 
-def engine_args(tokens, embd=None, embd_mask=None, pos3=None, temperature=1.0, top_k=20, top_p=0.95, min_p=0.0, presence_penalty=0.0, seed=0, max_new=512, stop_ids=EOS_IDS, cache=None, wasm=None, wasm_data=None, *, thinking):
+def engine_args(tokens, embd=None, embd_mask=None, pos3=None, temperature=1.0, top_k=20, top_p=0.95, min_p=0.0, presence_penalty=0.0, seed=0, max_new=512, stop_ids=EOS_IDS, cache=None, wasm=None, wasm_data=None, tools=False, *, thinking):
     # 预先准备好 qwen_prefill 的参数 (拿到 ticket 之后不能再出错, 否则后面的 prefill 都会卡住); embd/embd_mask/pos3 同 eval_tokens, 调用方要保持它们存活
     # cache: cache_plan 的返回值, None 表示本请求不用前缀缓存; thinking: prompt 是否开了 thinking (见 generate)
     # wasm: 自定义采样模块 (wasm_sampler.compile 的结果), None 表示用内置采样 (上面的采样参数); 有 wasm 时采样参数和 seed 都不起作用; wasm_data: 交给 sampler_init 的 custom_data (bytes), None 表示没有
@@ -219,7 +247,7 @@ def engine_args(tokens, embd=None, embd_mask=None, pos3=None, temperature=1.0, t
         pos, hs, ks, roles, tail, tail_role = cache
         m = max(1, len(pos))
         c = (len(pos), (ctypes.c_int * m)(*pos), hs, ks, (ctypes.c_int * m)(*roles), tail, len(tail), tail_role)
-    return ((ctypes.c_int * n)(*tokens), n, p_embd, p_mask, p_pos, temperature, top_k, top_p, min_p, presence_penalty, seed & 0xffffffffffffffff, max_new, (ctypes.c_int * len(stop_ids))(*stop_ids), len(stop_ids)) + c + (int(thinking), wasm, len(wasm) if wasm else 0, wasm_data, len(wasm_data) if wasm_data else 0)
+    return ((ctypes.c_int * n)(*tokens), n, p_embd, p_mask, p_pos, temperature, top_k, top_p, min_p, presence_penalty, seed & 0xffffffffffffffff, max_new, (ctypes.c_int * len(stop_ids))(*stop_ids), len(stop_ids)) + c + (int(thinking), int(tools), wasm, len(wasm) if wasm else 0, wasm_data, len(wasm_data) if wasm_data else 0)
 
 
 def engine_prefill(slot, ticket, args): # 阻塞: 在 C++ 里按 ticket 顺序等前面的 prefill, 算完并采样出第一个 token 后返回

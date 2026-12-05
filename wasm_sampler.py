@@ -23,8 +23,8 @@ G_image = None # chroot 镜像 tar, None 表示未配置
 G_dir = None # 缓存目录: <sha256>.wasm
 G_tmp = None # 编译用的临时目录放在这里: qwen_wasm_<pid>_<uuid>, 用完删除
 SIGS = [("undefined symbol: sample(void*, void*, int&)", "缺少 int sample(void* data, void* out, int& out_len) 的定义 (函数名或参数类型不对)"),
-        ("undefined symbol: sampler_init(bool, void*, unsigned long long, void*, int&)", "缺少 void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) 的定义 (函数名或参数类型不对)"),
-        ("differ only in their return type", "返回值类型不对: 要求 int sample(void*, void*, int&) 和 void sampler_init(bool, void*, uint64_t, void*, int&)"),
+        ("undefined symbol: sampler_init(bool, bool, void*, unsigned long long, void*, int&)", "缺少 void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) 的定义 (函数名或参数类型不对)"),
+        ("differ only in their return type", "返回值类型不对: 要求 int sample(void*, void*, int&) 和 void sampler_init(bool, bool, void*, uint64_t, void*, int&)"),
         ("different language linkage", "sample / sampler_init 不能声明成 extern \"C\"")] # 链接 / 编译报错里的特征 -> 提示
 
 

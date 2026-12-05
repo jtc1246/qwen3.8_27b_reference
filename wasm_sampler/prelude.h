@@ -38,10 +38,28 @@ void operator delete[](void* p, size_t, std::align_val_t) noexcept { free(p); }
 const int QS_VOCAB = 248320; // logits 个数, 含控制 token 和输出层填充位
 const int QS_N_TEXT = 248044; // 普通文本 token 是 [0, QS_N_TEXT)
 const int QS_IM_END = 248046, QS_THINK_END = 248069;
+const int QS_TOOL_CALL = 248058, QS_TOOL_CALL_END = 248059, QS_NL = 198; // 函数调用的结构 token 和调用间的单换行 token (is_tool_call_mode 时按状态机可返回)
 
 // 返回值的合法性 (服务端检查, 不合法则请求报错): 普通文本; 思考中 (thinking 模式且还没返回过 QS_THINK_END) 是 QS_THINK_END (结束思考), 否则是 QS_IM_END (结束本次生成); 思考中不能直接返回 QS_IM_END, 其余控制 token (包括 endoftext 248044) 都不允许
+// is_tool_call_mode 时思考结束后还按工具调用状态机放行结构 token (集合见 QsToolState::allowed), 状态由用户自己跟踪 (每返回一个 token 后 update); 违反集合的返回值会让整个请求报错结束
 // 何时结束思考、何时结束生成完全由用户决定, 没有额外的结束信号; 不返回结束 token 就一直生成到上下文用完
-inline bool qs_allowed(int id, bool in_thinking) { return (id >= 0 && id < QS_N_TEXT) || id == (in_thinking ? QS_THINK_END : QS_IM_END); }
+inline bool qs_allowed(int id, bool in_thinking) { return (id >= 0 && id < QS_N_TEXT) || id == (in_thinking ? QS_THINK_END : QS_IM_END); } // 非工具调用模式的合法集合
+struct QsToolState { // 工具调用模式的状态机 (与服务端一致)
+    int s = 0; // 0 正常, 1 调用内, 2 刚出 </tool_call>, 3 刚出换行
+    void update(int t) {
+        if (t == QS_TOOL_CALL) s = 1;
+        else if (t == QS_TOOL_CALL_END) s = 2;
+        else if (s == 2) s = t == QS_NL ? 3 : 0;
+    }
+    bool allowed(int id, bool in_thinking) const { // 当前可返回的集合 (思考中时结构状态必为 0)
+        if (in_thinking) return (id >= 0 && id < QS_N_TEXT) || id == QS_THINK_END;
+        bool text = id >= 0 && id < QS_N_TEXT;
+        if (s == 0) return text || id == QS_IM_END || id == QS_TOOL_CALL;
+        if (s == 1) return text || id == QS_TOOL_CALL_END; // 调用内: 不能 im_end
+        if (s == 2) return id == QS_IM_END || id == QS_NL; // 结束, 或换行后开下一个调用
+        return id == QS_TOOL_CALL;
+    }
+};
 inline float qs_half_to_float(uint16_t h) { // IEEE fp16 -> float (含非规格化数、inf、nan)
     uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, f;
     if (e == 31) f = s | 0x7f800000 | (m << 13);
@@ -57,11 +75,11 @@ inline float qs_half_to_float(uint16_t h) { // IEEE fp16 -> float (含非规格�
 const int QS_OUT_CAP = 4 << 20; // 自定义输出缓冲 4MB (额度之外的硬上限)
 
 // 用户实现:
-// sampler_init: 每个请求开始时调用一次; is_thinking_mode: 本次是否开了 thinking (生成从思考中开始); custom_data: 请求的 sampler_data (base64 解码后), 没有时为 nullptr / 0, 整个请求内有效
+// sampler_init: 每个请求开始时调用一次; is_thinking_mode: 本次是否开了 thinking (生成从思考中开始); is_tool_call_mode: 本次是否允许函数调用 (请求带 tools); custom_data: 请求的 sampler_data (base64 解码后), 没有时为 nullptr / 0, 整个请求内有效
 // sample: 每步调用一次, data 是本步的 QS_VOCAB 个 logits (float32 原始输出, 小端), 返回本步的 token
 // out / out_len: 自定义输出 (二进制, 服务端 base64 返回给客户端): 往 out 写数据并把字节数写进 out_len (每次调用前被清零, 不写就是没有输出)
 // 额度: sampler_init 1MB, 之后每个 token 2*(QS_VOCAB+1000) 字节, 没用完的累积; 单次写入超过剩余额度或 4MB 缓冲, 本请求报错
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
 int sample(void* data, void* out, int& out_len);
 
 float qs_logits[QS_VOCAB];
@@ -73,9 +91,9 @@ __attribute__((export_name("qs_logits_ptr"))) float* qs_logits_ptr() { return qs
 __attribute__((export_name("qs_output_ptr"))) uint8_t* qs_output_ptr() { return qs_output; }
 __attribute__((export_name("qs_output_len_ptr"))) int* qs_output_len_ptr() { return &qs_output_len; }
 __attribute__((export_name("qs_alloc"))) void* qs_alloc(uint32_t n) { return malloc(n); } // 服务端用它在线性内存里放 custom_data
-__attribute__((export_name("qs_init"))) void qs_init(int thinking, void* p, uint64_t n) {
+__attribute__((export_name("qs_init"))) void qs_init(int thinking, int tool_call, void* p, uint64_t n) {
     qs_output_len = 0; // 每次调用前清零, 不残留上一次的
-    sampler_init(thinking != 0, p, n, qs_output, qs_output_len);
+    sampler_init(thinking != 0, tool_call != 0, p, n, qs_output, qs_output_len);
 }
 __attribute__((export_name("qs_sample"))) int qs_sample() {
     qs_output_len = 0;
