@@ -1,6 +1,6 @@
 # Python 部分实现
 
-python 代码在仓库根目录, 与具体后端无关; 各后端 (`qwen_cpu/`、`qwen_cuda/`) 只有 C++ 库, C 接口相同。用法见 README, 自定义采样见 [custom_sampler.md](custom_sampler.md)。
+python 代码在仓库根目录, 与具体后端无关; 各后端 (`qwen_cpu/`、`qwen_cuda/`、`qwen_npu/`) 只有 C++ 库, C 接口相同。用法见 README, 自定义采样见 [custom_sampler.md](custom_sampler.md)。
 
 文中控制 token 都按 id 记: im_start 248045、im_end 248046、endoftext 248044、思考开始 248068、思考结束 248069、图片开始 / 图片占位 / 图片结束 248053 / 248056 / 248054。
 
@@ -30,7 +30,7 @@ OpenAI 兼容服务 (单个后端)。
 
 - 接口: `POST /v1/chat/completions` (支持 `stream`), `GET /v1/models`, `GET /health`
 - 模型名: `{--model-name}-{--type}`, 默认 `qwen3.8-27b-{cpu,cuda,npu}`, 只用于 `/v1/models` 和响应里的 `model` 字段, 请求里的 `model` 不校验。`/v1/models` 返回 `{"object": "list", "data": [{"id": "qwen3.8-27b-cuda", "object": "model", "created": <请求时的时间戳>, "owned_by": "local"}]}`
-- 支持的参数: `messages` (system/user/assistant, 文本 + `image_url` 图片, 只支持 base64 的 data URL `data:<类型>;base64,<数据>`, 不支持链接, 不会因为图片发出网络请求), `temperature`, `seed`, 思考控制 (`enable_thinking` 或 `chat_template_kwargs.enable_thinking`; `reasoning_effort`: none/minimal 关闭思考, low/medium/high/xhigh), 自定义采样 (`sampler_cpp` / `sampler_data`, 只有 cuda, 见 [custom_sampler.md](custom_sampler.md)), 其余参数忽略
+- 支持的参数: `messages` (system/user/assistant/tool, 文本 + `image_url` 图片, 只支持 base64 的 data URL `data:<类型>;base64,<数据>`, 不支持链接, 不会因为图片发出网络请求), `tools` (函数调用, 见 3.4 节), `temperature`, `seed`, 思考控制 (`enable_thinking` 或 `chat_template_kwargs.enable_thinking`; `reasoning_effort`: none/minimal 关闭思考, low/medium/high/xhigh), 自定义采样 (`sampler_cpp` / `sampler_data`, 只有 cuda, 见 [custom_sampler.md](custom_sampler.md)), 其余参数忽略
 - 启动时先加载完所有内容再开始监听; 流式请求的客户端断开会立即停止生成
 
 ### 3.2 采样和返回文本
@@ -48,7 +48,7 @@ OpenAI 兼容服务 (单个后端)。
 ### 3.4 拼 prompt (`build_tokens`)
 
 - tokenizer 和 chat 模板自己实现 (`qwen_tok.py` + `build_tokens`, 不用任何第三方库)
-- 按 chat_template.jinja 的结构 (不含 tools) 在 python 里直接拼 token 序列, 控制 token (im_start、im_end、思考开始 / 结束、图片开始 / 结束等) 只由结构代码按 id 插入, 消息正文 (content、文本 part、reasoning_content) 只用 `qwen_tok.encode` 按文本分词, 正文里任何字符串都只是普通文本, 不可能变成控制 token; 图片占位 token 按图片 grid 展开
+- 按 chat_template.jinja 的结构在 python 里直接拼 token 序列 (tools 见下面函数调用一条), 控制 token (im_start、im_end、思考开始 / 结束、图片开始 / 结束等) 只由结构代码按 id 插入, 消息正文 (content、文本 part、reasoning_content) 只用 `qwen_tok.encode` 按文本分词, 正文里任何字符串都只是普通文本, 不可能变成控制 token; 图片占位 token 按图片 grid 展开
 - 与官方模板的区别: 正文不做 trim (原样), 也不补模板为 trim 加的换行; 不做任何空字符串判断 (有 system 消息就有 system 块, 内容为空也一样; text part 必须有字符串 text, 否则 400)
 - 历史 assistant 消息还原成当时的生成提示 + 原样内容: 有 `reasoning_content` 字段 (字符串, 空串也算) 时是 [思考开始] `\n` + reasoning_content + [思考结束] + content, 否则是 [思考开始] `\n\n` [思考结束] `\n\n` + content。客户端原样回传本服务返回的内容时, 历史 assistant 段与生成时的 token 相同 (多轮能命中输出缓存点); 不回传 reasoning_content 时那一轮回复对不上 (当轮命中不到它), 但之后各轮的还原方式一致, 能用上前一轮写下的缓存点
 - **函数调用 (tools)**: `tools` 的存在与否是唯一开关 (必须是非空的对象列表, 空列表 400; `tool_choice` 等其它控制字段一律忽略), 三个后端都支持。tools 定义与 reasoning 指令、用户 system 内容合并渲染进开头同一个 system 块 (与官方模板逐字一致, 指令里的 `<tool_call>` 结构 token 按 id 插入, 工具 JSON 是整个对象按插入顺序 tojson)。采样状态机只管结构 token: 思考结束后才可采样 `<tool_call>`, 调用内只放行文本和 `</tool_call>` (不能 im_end), `</tool_call>` 后只允许 `<|im_end|>` 或 单个换行 token (198), 换行后只允许 `<tool_call>`; 块内的 `<function=`/`<parameter=` 是纯文本自由生成, 调用结束后一次性 best-effort 解析 (类型按 tools 的 schema: string/未声明原样, 其它 json.loads 失败保持字符串; 重复参数名后者覆盖; 名字/值原文不 strip), **解析失败不报错**: 函数名固定为 `__unparsed__`、无参数、带 `parse_error` 字段, 原文仍在 raw_output 里。正文 (若有) 一定在调用之前, 与第一个调用间的 `\n\n` 分隔归属 content 原文 (重建时不另插)。每个调用带 4 个自定义 key: `raw_output` ([块内原文, 是否尾随换行]) + `template_level_protocol` (`jtc.raw_xml.qwen35.v1_0`), `raw_token_ids` (`<tool_call>` 到 `</tool_call>` 及可选尾随换行的完整 token, int24 小端 base64 单串) + `tokenizer_match_version` (`jtc.qwen35.v1_0`)。回传重建按层回退 (每层先验版本标识): raw_token_ids (逐 token 精确) > raw_output (本协议原文重分词; 也认 glm 的 `jtc.one_name_then_paired_key_value_key_first.v1_0`, 还原成本模板 XML) > name/arguments (string 原样其它 tojson)。带 tool_calls 的 assistant 后面必须紧跟数量相等、顺序一致的 tool 结果 (双方都有 id 时按位置比对), 结尾带 tool_calls 的 assistant 报 400 (调用不支持续写, 续写部分思考/正文后正常发起调用可以); 函数调用相关文本 (调用段、tool 结果) 不查不写输出 token 缓存, 思考和正文照常; 思考+正文+调用整轮直到 im_end 是一个缓存块; 流式时调用段每 token 发空串 content 保活, 攒完整后一次性发带 `tool_calls` 的 delta, finish_reason 为 `tool_calls` (tests/test_tools.py)
@@ -91,3 +91,6 @@ OpenAI 兼容服务 (单个后端)。
 - `tests/test_server.py`: 服务端到端测试 (system、思考开关、流式、图片、图片缓存、多图、seed、并发); `--model` 指定请求里的模型名 (经路由测试时用)
 - `tests/test_router.py`: 路由测试 (模型列表、按模型名转发、大小写、不匹配 / 匹配多个时报错)
 - `tests/test_wasm_sampler.py`: 自定义采样测试, 覆盖范围见 [custom_sampler.md](custom_sampler.md) 第二部分第 6 节
+- `tests/test_wasm_output.py`: 自定义采样的输出通道测试
+- `tests/test_continue.py` / `tests/test_tools.py`: 续写 / 函数调用测试 (需要服务, 另读 `QWEN_MODELS` 下的 tokenizer)
+- `tests/bench_api.py`: 经 OpenAI 服务的速度测试 (README 性能数据的来源); `tests/bench_engine.py`: cuda 引擎模式速度; `tests/doorbell_cmp.py`: NPU doorbell 与 sync 路径逐 token 对比

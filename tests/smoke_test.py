@@ -43,7 +43,7 @@ def bytes_to_unicode(): # GPT-2 byte-level BPE 的字节到可见字符映射
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--gguf", default="/root/local_llm/models/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
+    p.add_argument("--gguf", default=os.environ.get("QWEN_MODELS", "/root/local_llm/models") + "/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--prompt", default="What is the capital of France? Answer in one sentence.")
     p.add_argument("--max-new", type=int, default=40)

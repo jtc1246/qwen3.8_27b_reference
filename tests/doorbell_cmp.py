@@ -6,7 +6,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import qwen
 
-st = "/root/local_llm/models/qwen38_27b_redhat_int4/model.safetensors"
+st = os.environ.get("QWEN_MODELS", "/root/local_llm/models") + "/qwen38_27b_redhat_int4/model.safetensors" # 权重根目录 (环境变量可覆盖)
 qwen.load(st, "npu", device=0, max_ctx=4096)
 rng = np.random.default_rng(0)
 qwen.reset()

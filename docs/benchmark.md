@@ -231,7 +231,7 @@ llama.cpp 编译脚本: `bench_cmp/build_llama_cann.sh` (仓库外)。运行必�
 
 - 单流 decode: 短上下文 8.2~8.6 tok/s, 长上下文 2~7 (2k: 4.0, 32k: 5.5, 128k: 3.2, 192k: 2.5); 开满优化 (MTP 投机 + decode graph + cpu binding) 10.7
 - 冷 prefill: 2k 上下文 454 tok/s, 32k 160, 192k 81 (随长度大幅下降; 本实现 prefill 564 @1k, 33k 长上下文实测 408)
-- 并发吞吐 (vLLM 强项): offered 32 req/s 时合计输出 111.65 tok/s (本实现 B=4 batch decode 原型为 51 tok/s, 见 npu_impl.md)
+- 并发吞吐 (vLLM 强项): offered 32 req/s 时合计输出 111.65 tok/s (本实现 B=4 batch decode 原型为 51 tok/s; 原型代码未入库, 正式代码仍是单序列)
 - 稳定性: 需 `VLLM_ASCEND_310P_GDN_WY=torch` 规避 GDN native WY 路径引擎崩溃, 另有 prefix-caching + MTP 同开输出损坏、长上下文引擎卡死等已知 issue
 
 ### 8.6 DeltaNet (GDN) 实现差异

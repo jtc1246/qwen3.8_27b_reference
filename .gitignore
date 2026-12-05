@@ -3,3 +3,4 @@ compile.log
 __pycache__/
 *.gguf
 /logs/
+tests/tokdb_cont_tmp/

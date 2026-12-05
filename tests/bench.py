@@ -8,7 +8,7 @@ import qwen
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--gguf", default="/root/local_llm/models/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
+    p.add_argument("--gguf", default=os.environ.get("QWEN_MODELS", "/root/local_llm/models") + "/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
     p.add_argument("--type", default="cuda", choices=list(qwen.LIBS), help="推理后端")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--device", type=int, default=0)

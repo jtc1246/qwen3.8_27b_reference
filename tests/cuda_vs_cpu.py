@@ -32,7 +32,7 @@ def compare(cpu, gpu, tag):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--gguf", default="/root/local_llm/models/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
+    p.add_argument("--gguf", default=os.environ.get("QWEN_MODELS", "/root/local_llm/models") + "/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--n", type=int, default=1100, help="随机 token 序列长度 (超过 1024 会跨 CUDA chunk)")
     args = p.parse_args()

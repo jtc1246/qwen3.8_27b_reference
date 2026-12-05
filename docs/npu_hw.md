@@ -17,24 +17,27 @@ Atlas 300I Duo (双 310P3) 上与本项目直接相关的硬件数字, 以及它
 
 ## 2. 这些数字如何决定设计
 
+本节多数条目写于 v1~v2 (GGUF 权重、fp32 激活/KV) 时期, 已被后续版本改变的地方在条目内注明, 当前实现以 [npu_impl.md](npu_impl.md) 为准。
+
 ### decode 上限 = 权重字节 / 204GB/s
 
 decode 每 token 把全部 matmul 权重流过一遍, 共享缓存帮不上忙 (只有一遍)。所以 decode 的一切优化最终都是在**减少字节**或**贴近 204**:
-当前重打包后 ~21.3GB → 理论上限 9.6 tok/s; 若换 4-bit 量化 (~14GB) → 上限 ~14 tok/s; 双芯片张量并行每颗减半。
+v1 (GGUF) 重打包后 ~21.3GB → 理论上限 9.6 tok/s; v3 起换 RedHat INT4, v4 (W4A8 布局) 起每 token 流读 ~14.8GB → 单芯上限 ~14 tok/s; 双芯张量并行每颗减半 (~7.7GB, 实测 20.5 tok/s, 非 DMA 开销见 npu_impl.md 第 9 节)。
 
 ### 反量化的向量预算: 每权重字节约 10 个"向量字节"
 
 带宽摊到每核每周期 ~24B, 而向量单元每周期只处理 256B。反量化链超过约 4-5 条指令/字节, 瓶颈就从带宽变成向量:
 - I8 系 (cast + scale 乘) 预算够 → 实测 195 GB/s, 基本贴满
 - I4 (nibble 乘法解码 + scale/bias 乘加) 超预算 → 实测只有 95 GB/s
-- 这也是为什么 q5_k/q6_k 宁可在 host 展开成 int8 (字节 +37%) 也不在片上解位打包: 310P **没有整数移位指令**, 位解包链太长, 省字节是负收益
+- 这也是为什么 (GGUF 时期) q5_k/q6_k 宁可在 host 展开成 int8 (字节 +37%) 也不在片上解位打包: 310P **没有整数移位指令**, 位解包链太长, 省字节是负收益
+- v4 起 decode 改走 W4A8 (int4 原位喂 cube 做 u8×u8 mmad, 向量侧只剩 2 条 And), 绕开了这个向量预算瓶颈, 见 npu_impl.md 第 2 节
 
 ### 一切矩阵计算必须上 cube, 且只能走 fp16 反量化
 
 vector fp32 只有 0.55T, 是 310P 版图里的"配角"; 真正算力全在 cube, 而 cube 不支持 fp32。于是:
 - matmul: 量化权重片上反量化成 fp16 → mmad (fp32 累加), 即 k_gemm
-- cube 直接吃 int8/int4 走不通: mmad 的 fractal k 粒度 (int8 为 32, int4 为 64) 与 k-quant 每 16/32 元素的 scale 组对不齐, 沿 k 累加时无法按组乘 scale
-- attention / DeltaNet 目前还是 fp32 向量 (prefill 的主要瓶颈), 被 0.55T 封顶, 后续也要 fp16 化上 cube
+- 对 GGUF k-quant, cube 直接吃 int8/int4 走不通: mmad 的 fractal k 粒度 (int8 为 32, int4 为 64) 与 k-quant 每 16/32 元素的 scale 组对不齐, 沿 k 累加时无法按组乘 scale。v4 起权重是 g128 对称 int4, 组与 fractal 对齐, decode 改为每 128-k 组内 u8×u8 mmad s32 精确累加、组间 f32 乘 scale (W4A8); prefill 仍走 fp16 反量化
+- (v1~v4) attention / DeltaNet 是 fp32 向量 (prefill 的主要瓶颈), 被 0.55T 封顶; 之后 v5 attention、v7 prefill 的 DeltaNet (split-fp16) 已上 cube, decode 的 DeltaNet 仍是 fp32 向量递推
 
 ### mmad 的两个硬约束 (k_gemm 的布局依据)
 
@@ -53,9 +56,9 @@ prefill 时 x (fp16 ~2.6MB) 被各核各块反复读, 全部命中共享缓存�
 
 decode 每 token ~800 次 kernel 启动 × 5µs ≈ 4ms (占 ~2%); 不构成当前瓶颈, 但 kernel 进一步拆小前要算这笔账。另一笔账是**汇合点的往返**: 每次 [launch + 等完成] 闭环 26µs, 实测大头在提交→设备侧派发→kernel 开跑的下行链路 (只把等待换成标志位轮询几乎无收益); 双芯 decode 每 token 129 个汇合点, v9 用预下发 + GM 标志位 doorbell (往返 12µs, 下发延迟被核上自旋隐藏) 把 decode 18.1 提到 20.3 tok/s。310P 不支持 host 内存映射 (zero-copy), 标志位只能放设备 GM、host 用 4B 同步 memcpy 轮询; kernel 侧轮询必须 volatile 读 + 每次 dcci。
 
-### KV cache fp32 的代价
+### KV cache fp32 的代价 (v1~v4)
 
-每 token 128KB, ctx 4096 共 512MB; 长上下文时 attention 读 KV 的量随 ctx 线性涨, 且 fp32 是 fp16 的两倍流量 — KV 转 fp16 (配合 attention 上 cube) 能同时省显存和带宽。
+每 token 128KB, ctx 4096 共 512MB; 长上下文时 attention 读 KV 的量随 ctx 线性涨, 且 fp32 是 fp16 的两倍流量 — KV 转低精度 (配合 attention 上 cube) 能同时省显存和带宽。v5 起 KV 改为 i8 per-128 组对称量化 (单芯每 token 40KB), attention 上 cube, 见 npu_impl.md 第 5 节。
 
 ## 3. 运维相关
 

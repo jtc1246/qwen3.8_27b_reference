@@ -178,7 +178,7 @@ KV cache 和所有中间结果都是 fp32 (HF 参考实现里 KV 是 bf16)。
 - **每个缓存点都写**: 命中之后的每个缓存点都写 kvcache 和 state, 输出缓存点也一定写 state, 没有 2048 / 512 的规则 (cpu 本来就慢, 每个点都能命中最省; prefill 因此在每个缓存点处切开 chunk, 对 cpu 没有性能影响)。已经有效存在的缓存点不重写。读取时不假设 state 一定存在: 从后往前找第一个自身有 state 文件、之前所有点都有效的缓存点
 - **格式**: KV 是 fp32, kvcache.bin 每段 `[16 层][K n×4096 字节 | V n×4096 字节]` (每 token 128KB, 是 cuda 的 4 倍); state.bin 把各层状态拼成与 cuda 槽状态相同的 `[48 层 DeltaNet][48 层 conv]`, 量化格式也相同, 压缩版在 CPU 上用线程池解码 (与编码端逐位相同)。metadata 的模型标识带 `cpu_f32` 后缀, cpu 和 cuda 的缓存点互相视为无效 (误用同一目录也不会读错格式)
 - **流程** (都在调用的 python 线程, 单序列): `qwen.generate(..., cache=...)` 用 `qwen_prefill_cached` 代替 `qwen_eval`, 返回时 prompt 的缓存已写完 (之后才出第一个 token); decode 时 `qwen_eval` 每 256 个 token 交出一段 KV; 生成结束 (包括客户端断开、生成器被关闭) 时 `qwen_cache_finish`: 以 im_end token 结束就再算一步把它写进去并生成输出缓存点, 否则删除临时文件, 返回时已写完 (客户端收到结束时输出部分已可用)
-- **验证** (`/root/local_llm/tests/prefix_cache_cpu/`, 不入库): 未量化 state 命中后第一个输出 token 的 logits 与不用缓存逐位相同, 多轮命中上一轮输出缓存点也逐位相同; 量化后命中 logits 相对差 1.9e-3, top1 一致; 每个缓存点都有 state, usage 统计与目录一致; `tests/test_server.py` 开缓存连跑两次全过; 流式中途断开后 tmp 为空
+- **验证** (测试代码未入库): 未量化 state 命中后第一个输出 token 的 logits 与不用缓存逐位相同, 多轮命中上一轮输出缓存点也逐位相同; 量化后命中 logits 相对差 1.9e-3, top1 一致; 每个缓存点都有 state, usage 统计与目录一致; `tests/test_server.py` 开缓存连跑两次全过; 流式中途断开后 tmp 为空
 
 ## 10. 精度
 

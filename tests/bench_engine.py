@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import qwen
 
 p = argparse.ArgumentParser()
-p.add_argument("--gguf", default="/root/local_llm/models/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
+p.add_argument("--gguf", default=os.environ.get("QWEN_MODELS", "/root/local_llm/models") + "/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf")
 p.add_argument("--device", type=int, default=0)
 p.add_argument("--lens", default="512,4096,16384,65536")
 p.add_argument("--decode", type=int, default=128)

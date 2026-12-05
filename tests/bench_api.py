@@ -14,15 +14,19 @@ import qwen_tok
 PADS = ("", "的", "7 ", "的7 ", "7 7 ", "的7 7 ", "7 7 7 ", "的7 7 7 ")  # 放 content 最前的微调填充 ('7 '=2, '的'=1), 逐个试到恰好相等
 p = argparse.ArgumentParser()
 p.add_argument("--base", default="http://127.0.0.1:8003/v1")
-p.add_argument("--hf-dir", default="/root/local_llm/models/qwen38_27b_hf")
-p.add_argument("--cache-dir", default="/root/local_llm/qwen_pf_curve_cache", help="服务端的缓存目录 (监视用, 必须与服务端一致)")
+p.add_argument("--hf-dir", default=os.environ.get("QWEN_MODELS", "/root/local_llm/models") + "/qwen38_27b_hf")
+p.add_argument("--cache-dir", default=None, help="服务端的缓存目录 (监视用, 必须与服务端一致; bigpf / all 阶段必填)")
 p.add_argument("--kmax", type=int, default=240, help="超长请求的 chunk 数 (每个 1024 token)")
 p.add_argument("--phase", default="all", choices=["sanity", "bigpf", "decode", "all", "ttft"])
 p.add_argument("--ttft-list", default="960,4000", help="首 token 延迟测试的输入总 token 数 (含生成提示), 逗号分隔")
-p.add_argument("--out", default="/root/local_llm/logs/qwen_api_curve.json")
-p.add_argument("--msgs-cache", default="/root/local_llm/logs/qwen_api_msgs.json", help="消息链构造结果缓存")
+p.add_argument("--out", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "qwen_api_curve.json"))
+p.add_argument("--msgs-cache", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "qwen_api_msgs.json"), help="消息链构造结果缓存")
 p.add_argument("--decode-list", default="64:64,64:256,64:1024,1024:64,1024:256,1024:1024,4096:1024,16384:1024,65536:1024", help="decode 组合, 逗号分隔的 ctx:n")
 args = p.parse_args()
+if args.phase in ("bigpf", "all") and args.cache_dir is None:
+    p.error("bigpf / all 阶段需要 --cache-dir (与服务端相同)")
+os.makedirs(os.path.dirname(args.out), exist_ok=True)
+os.makedirs(os.path.dirname(args.msgs_cache), exist_ok=True)
 qwen_tok.load(os.path.join(args.hf_dir, "tokenizer.json"))
 U = urllib.parse.urlparse(args.base)
 

@@ -12,6 +12,7 @@
 | `gguf.h` | 与 `qwen_cpu/gguf.h` 相同 (只改了 include guard) |
 | `quants_ref.h` | 量化块结构、`row_bytes`、标量参考反量化 (软件 fp16 转换, 不需要 AVX) |
 | `cache.h` | 前缀缓存 (4.2 节): raw syscall 封装、SHA-256、槽状态 8 bit 编码 (AVX2)、写盘线程、量化线程、metadata 读写 |
+| `wasm_sampler.h` | 自定义采样的 wasm 运行时 (WAMR), 见 [custom_sampler.md](custom_sampler.md) |
 
 python 端共用仓库根目录的 `qwen.py` (`load(gguf, "cuda", device=N)`), C 接口与 CPU 版相同 (直接模式, 用槽 0), 只是 `qwen_init` 的第二个参数是 GPU 编号而不是线程数; 另有 CUDA 独有的引擎模式接口 (4.1 节, `qwen.engine_*`)。
 
@@ -39,7 +40,7 @@ python 端共用仓库根目录的 `qwen.py` (`load(gguf, "cuda", device=N)`), C
 - decode 的 matmul (T < 16, GEMV): 每个 lane 负责一个 32 元素子块。q4_k/q5_k/q6_k 的量化值 (整数, half 精确) 直接与 x 用 half2 相乘累加, scale/min 提到子块外 (d1·Σ(x·q) − m1·Σx), 每 4 项转 fp32 (激活最大 ~437 时不溢出, q6_k 余量最小, 上限约 511); q8_0/f32 仍是 w = q·d (half) 再乘 x, 每 8 个乘积 half 累加后转 fp32; 之后 fp32 跨子块累加和 warp 归约 (llama.cpp 的 f16 权重 mmvf 默认整行用 half2 累加)
 - attention (prefill 和 decode): q、p 转 fp16, q·Kᵀ 和 P·V 用 tensor core `mma` (fp32 累加); softmax (max/exp/sum) 和跨 warp / 跨段的合并是 fp32 (llama.cpp 的 flash attention 强制 F32 累加)
 
-本卡实测 (`/root/local_llm/tests/mma_bench`): mma fp16 输入 fp32 累加 142~148 TFLOPS, fp16 累加 140 TFLOPS (fp32 累加没有变慢), CUDA core HFMA2 97 TFLOPS, FFMA 72 TFLOPS。
+本卡实测 (微基准代码未入库): mma fp16 输入 fp32 累加 142~148 TFLOPS, fp16 累加 140 TFLOPS (fp32 累加没有变慢), CUDA core HFMA2 97 TFLOPS, FFMA 72 TFLOPS。
 
 KV cache 是 q8_0 (llama.cpp 默认 F16, q8_0 是可选的 `-ctk q8_0 -ctv q8_0`): 每 32 维一块, scale d = amax/127 (fp16), q = round(x/d), 与 llama.cpp `quantize_row_q8_0` 相同; 读取时 int8 精确转 half 再乘 d (舍入一次, 等于 half(q·d)), 之后与原来一样 fp16 进 tensor core。存储与 GGUF 不同: 每层 K、V 各一个 int8 `[ctx][1024]` 和一个 fp16 scale `[ctx][32]` (4 个头 × 8 块), 都是 16 字节对齐。
 
@@ -109,7 +110,7 @@ lm_head 用同一个 `k_mm_q6_k` (T = 1); logits 拷回 pinned host 内存后, �
 - `qwen_selftest`: 6 个真实 tensor (覆盖 f32 / q8_0 / q4_k / q5_k / q6_k 和 lm_head), GPU 反量化与标量参考对比 (实测逐位一致), T = 13 (GEMV) 和 T = 100 (tensor core GEMM, 含不满 64 的 tile) 的 matmul (输入取 fp16 可精确表示的值) 与 double 点积对比 (相对误差 1~5e-5, 阈值 2e-4; 全 fp32 时约 1.5e-8)
 - `tests/cuda_vs_cpu.py`: 同一进程加载 CPU 和 CUDA 两个库, 对比每层 hidden 和 logits: 1100 token prefill (跨 chunk; `--n 4000` 也测过)、逐 token decode、图片 embedding + MRoPE 位置。hidden 相对误差约 2e-3, logits 约 1e-3~2e-3 (阈值 5e-3; KV fp16 时约 1e-3 / 5e-4~1e-3; 全 fp32 时都在 1e-6 量级), top1 全部一致, top-10 重合 9~10 个, 贪心生成结果相同
 - `tests/test_server.py` 对 `server.py --type cuda` 全部通过 (开 `--cache-dir` 时连跑两次也全部通过)
-- 前缀缓存 (测试在仓库外 `/root/local_llm/tests/prefix_cache/`): C++ SHA-256 与 hashlib 一致; 状态编码在 3 份真实状态上 CPU / GPU 解码逐位相同, DeltaNet 各头相对误差 4.4e-3~4.6e-3, 与实验记录一致; 端到端: 82 个缓存点的长对话 state 规则逐点核对、改最后一条消息时命中最后一个有 state 的公共点、重启后从磁盘 (压缩 state) 命中、同一目录第二个进程退出并打印占用者、图片 (同尺寸不同图片不命中)、流式、客户端断开后无输出缓存点且 tmp 为空、4 个并发同一 prompt。7.2K token prompt 命中时读 390MB 用 0.055s, 写入 (7.2K token KV + state) 0.3s; usage 统计与目录里实际写入的一致; 原样回传 (开/不开 thinking × 流式/非流式) 时历史回复与生成 token 逐个相同; 不回传 reasoning 时第 3 轮的缓存点与第 2 轮写下的相同
+- 前缀缓存 (测试代码未入库): C++ SHA-256 与 hashlib 一致; 状态编码在 3 份真实状态上 CPU / GPU 解码逐位相同, DeltaNet 各头相对误差 4.4e-3~4.6e-3, 与实验记录一致; 端到端: 82 个缓存点的长对话 state 规则逐点核对、改最后一条消息时命中最后一个有 state 的公共点、重启后从磁盘 (压缩 state) 命中、同一目录第二个进程退出并打印占用者、图片 (同尺寸不同图片不命中)、流式、客户端断开后无输出缓存点且 tmp 为空、4 个并发同一 prompt。7.2K token prompt 命中时读 390MB 用 0.055s, 写入 (7.2K token KV + state) 0.3s; usage 统计与目录里实际写入的一致; 原样回传 (开/不开 thinking × 流式/非流式) 时历史回复与生成 token 逐个相同; 不回传 reasoning 时第 3 轮的缓存点与第 2 轮写下的相同
 - KV q8_0 vs fp16 (同一 CUDA 实现, 真实长文本: llama.cpp 文档 + 本仓库文档): prefill 后 teacher forcing 128 步, 4K 上下文 KL 平均 5.1e-5 (最大 7.9e-4), top1 一致 127/128, PPL 2.0723 → 2.0717; 32K 上下文 KL 平均 5.7e-6 (最大 9.3e-5), top1 128/128, PPL 1.4415 → 1.4413; 30K token 的 needle 检索 (深度 10% / 50% / 90%) 贪心输出逐字相同。q8_0 存储与 "fp16 存储 q8_0 还原值" 的假量化版本逐位一致
 
 ## 6. 性能 (RTX 6000D, `tests/bench.py --type cuda`)
@@ -125,7 +126,7 @@ lm_head 用同一个 `k_mm_q6_k` (T = 1); logits 拷回 pinned host 内存后, �
 
 KV 改 q8_0 后 prefill 不变 (fp16 时 4K / 64K / 256K 分别为 2409 / 1921 / 1164 tok/s)。
 
-bench 的 decode 包含 python 和采样开销, 单纯 `qwen_eval` 约 15.0ms/token; 采样: 贪心 0.16ms, top_k=20 约 0.09ms (单遍扫描维护前 k 个, 原来 nth_element 要 1.5ms)。prefill 的 prompt 不满一个 chunk (256) 时 block 数少, 速度偏低。
+bench 的 decode 包含 python 和采样开销, 单纯 `qwen_eval` 约 15.0ms/token; 采样: 贪心 0.16ms, top_k=20 约 0.09ms (单遍扫描维护前 k 个, 原来 nth_element 要 1.5ms)。prefill 的 prompt 远不满一个 chunk (1024) 时 block 数少, 速度偏低。
 
 理论上限 (实测只读带宽 1339GB/s, mma 145 TFLOPS): decode 短上下文 79 tok/s、256K 52 tok/s (每 token 读权重 16.7GB + KV 34KB × 上下文长度; KV fp16 时 256K 为 39 tok/s); prefill 只算 matmul 约 2980 tok/s (48.7 GFLOP/token), 256K 平均 (attention 计算量与 matmul 相当) 约 1430 tok/s。
 
@@ -163,4 +164,4 @@ prefill 与 decode 同时跑 (prefill 4096 token, 括号内是相对各自单独
 
 - **decode**: 约为带宽理论值 (12.5ms/token) 的 84%; 单个 GEMV (真实形状, 不命中 L2) 整卡 1070~1270GB/s (带宽的 80~95%), 32 SM 时 720~1210GB/s (q8_0 最高, q4_k 最低); 长上下文 attention 约 80~89%
 - **prefill**: GEMM 已接近 tensor core 峰值, 剩下的是 DeltaNet 递推 (按 token 串行) 和小 n 的 matmul; 递推可以改成 chunked (WY) 形式用 mma 计算
-- 没有前缀缓存; SM 分区比例固定, 没有按 decode 数量调整; B > 1 的 decode GEMV 用 NT = 8 的通用模板, 可以按 B 特化; T = 16~100 的短 prefill 偏慢
+- 前缀缓存没有清理 (只增不减, 见 4.2 节); SM 分区比例固定, 没有按 decode 数量调整; B > 1 的 decode GEMV 用 NT = 8 的通用模板, 可以按 B 特化; T = 16~100 的短 prefill 偏慢

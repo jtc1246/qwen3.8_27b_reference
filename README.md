@@ -65,16 +65,18 @@
 - [docs/model.md](docs/model.md): 模型结构、计算公式、GGUF 格式与 Q4_K_M 量化方式
 - [docs/cpu_impl.md](docs/cpu_impl.md): C++ 实现细节
 - [docs/cuda_impl.md](docs/cuda_impl.md): CUDA 实现 (`qwen_cuda/`, 只依赖驱动的 driver API) 与 CPU 版的差异、验证和性能
-- [docs/npu_impl.md](docs/npu_impl.md): 华为昇腾 310P 实现 (`qwen_npu/`, W4A8 + cube attention + 双芯张量并行, 未接入 python 服务)
+- [docs/npu_impl.md](docs/npu_impl.md): 华为昇腾 310P 实现 (`qwen_npu/`, W4A8 + cube attention + 双芯张量并行, 服务的 `npu` 后端)
 - [docs/benchmark.md](docs/benchmark.md): 与 llama.cpp、vLLM 的速度对比 (环境、版本、方法), 以及 llama.cpp 激活量化的精度实测
 - [docs/python_impl.md](docs/python_impl.md): python 部分 (服务、路由、tokenizer、拼 prompt、缓存) 的完整实现和内部机制
 - [docs/custom_sampler.md](docs/custom_sampler.md): 自定义采样 (CUDA) 的使用方式 (接口、代码写法、token 范围、样例) 和内部实现
+- [docs/npu_hw.md](docs/npu_hw.md): 昇腾 310P 硬件特性与 NPU 实现的设计约束
+- `notes/`: 开发过程中的调研与实验记录 (并行 decode、状态缓存/量化、tokenization、大 MoE 可行性), 不是使用文档
 
 ## 环境准备
 
 以下假设是一台普通的 x86_64 Linux, 没有 musl, 已安装 conda。
 
-**1. 确认 CPU 支持 AVX-512** (需要 avx512f/bw/dq/vl, 输出 4 行即可):
+**1. 确认 CPU 支持 AVX-512** (只有 `cpu` 后端需要, 需要 avx512f/bw/dq/vl, 输出 4 行即可; `cuda` 后端只需 AVX2, `npu` 后端运行时检测, 没有 AVX-512 时用 AVX2):
 
 ```bash
 grep -o -w -E 'avx512f|avx512bw|avx512dq|avx512vl' /proc/cpuinfo | sort -u
@@ -95,7 +97,7 @@ $MUSL_BIN/g++ --version
 
 `compile.sh` 通过环境变量 `MUSL_BIN` 找编译器, CMake 中写的是 `$ENV{MUSL_BIN}/g++`。
 
-**3. conda 环境** (环境名需要是 `local_llm`, `compile.sh` 会激活它; 用 conda-forge, 不需要 Anaconda 默认 channel):
+**3. conda 环境** (环境名需要是 `local_llm`, `compile.sh` 会激活它; 用 conda-forge, 不需要 Anaconda 默认 channel; conda 可用 [Miniforge](https://github.com/conda-forge/miniforge)):
 
 ```bash
 conda create -n local_llm -c conda-forge --override-channels python=3.13 cmake
@@ -116,8 +118,8 @@ pip install -r requirements_cuda.txt --extra-index-url https://download.pytorch.
 
 **4. 自定义采样 (可选, 只有 cuda)**: 不用这个功能可以跳过, 其余功能不受影响。需要两样东西:
 
-- WAMR 源码: 仓库里的 `resources/WAMR-2.4.5.tar.gz` (编译 CUDA 版时用)
-- 编译镜像: [sampler_rootfs.tar.7z](https://github.com/jtc1246/qwen3.8_27b_reference/releases/download/wasm/sampler_rootfs.tar.7z) (运行服务时用, 解压后是 `sampler_rootfs.tar`)
+- WAMR 源码: 仓库里的 `resources/WAMR-2.4.5.tar.gz` (编译 CUDA 版时用; 上游 [WAMR-2.4.5](https://github.com/bytecodealliance/wasm-micro-runtime/releases/tag/WAMR-2.4.5))
+- 编译镜像: [sampler_rootfs.tar.7z](https://github.com/jtc1246/qwen3.8_27b_reference/releases/download/wasm/sampler_rootfs.tar.7z) (运行服务时用, 解压后是 `sampler_rootfs.tar`, 需要 `7z` 命令)
 
 ```bash
 # 在仓库根目录执行
@@ -152,6 +154,7 @@ NPU 版本 (需要昇腾驱动和 CANN toolkit + ops 包, 用系统 g++ 而不�
 
 ```bash
 export CANN_HOME=/path/to/ascend-toolkit/latest
+export CMAKE_BIN=cmake # compile.sh 里的默认值是本人本机的 cmake 路径, 其它环境必须设置 (cmake ≥ 3.16)
 ./qwen_npu/compile.sh
 ```
 
@@ -218,4 +221,7 @@ python 代码在仓库根目录, 与具体后端无关 (各后端只有 C++ 库,
   - `tests/test_server.py`: 服务端到端测试
   - `tests/test_router.py`: 路由测试
   - `tests/test_wasm_sampler.py`: 自定义采样测试 (另需 `--hf-dir`)
-- 其他测试 (直接加载 C++ 库, 不需要服务): `tests/smoke_test.py` (冒烟测试), `tests/cuda_vs_cpu.py` (CPU 与 CUDA 逐层数值对比), `tests/bench.py` (prefill / decode 速度)
+  - `tests/test_continue.py` (续写)、`tests/test_tools.py` (函数调用)、`tests/test_wasm_output.py` (自定义采样的输出通道)
+  - `tests/bench_api.py`: 上面性能测试的客户端 (只用标准库)
+- 其他测试 (直接加载 C++ 库, 不需要服务): `tests/smoke_test.py` (冒烟测试), `tests/cuda_vs_cpu.py` (CPU 与 CUDA 逐层数值对比), `tests/bench.py` (prefill / decode 速度), `tests/bench_engine.py` (cuda 引擎模式速度), `tests/doorbell_cmp.py` (NPU doorbell 与 sync 路径逐 token 对比)
+- 测试脚本的模型默认路径是本人本机的 `/root/local_llm/models`, 可用环境变量 `QWEN_MODELS` 改权重根目录 (目录下按 `qwen38_27b_q4km/`、`qwen38_27b_redhat_int4/`、`qwen38_27b_hf/` 放置), 或用各脚本的命令行参数直接指定
