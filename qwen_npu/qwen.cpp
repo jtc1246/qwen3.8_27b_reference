@@ -584,6 +584,46 @@ __attribute__((target("avx512f"))) void qx8_avx512(const float* x, int k, uint8_
         for (int j = 0; j < KS / 4; j++) memcpy(rep + (size_t)c * k + j * 512, &xu[(4 * j + c) * 128], 128);
 }
 
+// 无 avx512 时的 AVX2 回退, 与 avx512 版逐字节一致 (cvtps_epi32 同为 ties-even; 打包值域 [1,255], packs/packus 两次饱和无损)
+__attribute__((target("avx2"))) void qx8_avx2(const float* x, int k, uint8_t* rep, float* aux) {
+    int KS = k / 128;
+    uint8_t xu[8704];
+    const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    for (int g = 0; g < KS; g++) {
+        const float* xg = x + g * 128;
+        __m256 vm = _mm256_setzero_ps();
+        for (int j = 0; j < 128; j += 8) vm = _mm256_max_ps(vm, _mm256_and_ps(_mm256_loadu_ps(xg + j), vabs));
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vm), _mm256_extractf128_ps(vm, 1));
+        m4 = _mm_max_ps(m4, _mm_shuffle_ps(m4, m4, 0x4e));
+        m4 = _mm_max_ps(m4, _mm_shuffle_ps(m4, m4, 0xb1));
+        float amax = _mm_cvtss_f32(m4);
+        if (amax < 1e-30f) amax = 1e-30f;
+        float sx = amax * (1.0f / 127.0f), inv = 127.0f / amax;
+        __m256 vinv = _mm256_set1_ps(inv);
+        __m256i vsum = _mm256_setzero_si256(), v128 = _mm256_set1_epi32(128);
+        for (int j = 0; j < 128; j += 32) { // 32 个 int32 -> packs/packus (按 128 位 lane) -> permutevar8x32 恢复顺序
+            __m256i q0 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg + j), vinv)), v128);
+            __m256i q1 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg + j + 8), vinv)), v128);
+            __m256i q2 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg + j + 16), vinv)), v128);
+            __m256i q3 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg + j + 24), vinv)), v128);
+            vsum = _mm256_add_epi32(vsum, _mm256_add_epi32(_mm256_add_epi32(q0, q1), _mm256_add_epi32(q2, q3)));
+            __m256i b = _mm256_packus_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3));
+            _mm256_storeu_si256((__m256i*)(xu + g * 128 + j), _mm256_permutevar8x32_epi32(b, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)));
+        }
+        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(vsum), _mm256_extracti128_si256(vsum, 1));
+        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4e));
+        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xb1));
+        float tt = ((float)_mm_cvtsi128_si32(s4) - 16384.0f) * -8.0f * sx;
+        for (int j = 0; j < 8; j++) {
+            aux[g * 8 + j] = sx;
+            aux[KS * 8 + g * 8 + j] = tt;
+            aux[2 * KS * 8 + g * 8 + j] = -128.0f * sx;
+        }
+    }
+    for (int c = 0; c < 4; c++)
+        for (int j = 0; j < KS / 4; j++) memcpy(rep + (size_t)c * k + j * 512, &xu[(4 * j + c) * 128], 128);
+}
+
 // decode 的汇合点: 取回两芯 partial -> CPU 残差累加 + RMSNorm (+qx8) -> 下发 (need_f32: ab gemv / lm_head 要 f32 xn)
 // 两线程各自算一份相同的结果 (输入相同, 逐位一致), 免去"等对方线程算完"的第二个 barrier
 void host_norm_push(const float* w, float* hidden_slot, bool with_partial, bool need_f32, bool need_quant, int32_t ring = 0, int32_t wait_seq = -1) {
@@ -616,7 +656,7 @@ void host_norm_push(const float* w, float* hidden_slot, bool with_partial, bool 
         for (int i = 0; i < D; i++) DV->xn_pin[i] = x[i] * rs * w[i];
     if (need_quant) {
         if (G_avx512) qx8_avx512(DV->xn_pin, D, DV->qx_pin, (float*)(DV->qx_pin + XQ_AUX));
-        else qx8_cpu(DV->xn_pin, D, DV->qx_pin, (float*)(DV->qx_pin + XQ_AUX));
+        else qx8_avx2(DV->xn_pin, D, DV->qx_pin, (float*)(DV->qx_pin + XQ_AUX));
     }
     pack_invalidate();
     if (need_quant) { // 一次上传 [xrep|xaux(|xn)], 把 qx8 缓存标成已就绪 (matmul 以 d_xn 指针为键, w8d 不读 f32 本体)
