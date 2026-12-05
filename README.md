@@ -212,7 +212,7 @@ python 代码在仓库根目录, 与具体后端无关 (各后端只有 C++ 库,
   - 支持的参数: `messages` (system / user / assistant / tool, 文本 + `image_url` 图片, 只支持 base64 的 data URL), `tools` (函数调用, 见 [docs/python_impl.md](docs/python_impl.md)), `temperature`, `seed`, 思考控制 (`enable_thinking` 或 `chat_template_kwargs.enable_thinking`; `reasoning_effort`: none / minimal 关闭思考, low / medium / high / xhigh), 自定义采样 (`sampler_cpp` / `sampler_data`, 只有 cuda), 其余参数忽略
   - 返回: 思考内容在 `reasoning_content`, 正文在 `content`, 都是模型原样生成的文本 (不做 strip); `usage` 里另有前缀缓存的命中 / 写入统计
   - 续写: 最后一条消息是 assistant 时从提交的内容往后继续生成 (有 `content` 从正文继续, 只有 `reasoning_content` 在思考内继续; 此时 `enable_thinking` 被忽略, 详见 [docs/python_impl.md](docs/python_impl.md))
-  - 默认采样参数与官方推荐一致, `temperature` 只覆盖温度; cuda 最多 4 个请求同时进行, 更多的排队; cpu / npu 串行处理
+  - 默认采样参数与官方推荐一致, `temperature` 只覆盖温度; cuda 最多 `--nseq` (默认 4) 个请求同时进行, 更多的排队; cpu / npu 串行处理
 - `router.py`: 同时启动多个后端, 对外是一个服务, 按请求里的 `model` 转发 (用法见上面的"多后端路由")
 - `qwen.py`: C++ 库的 ctypes 封装, 可以不起服务直接在 python 里推理: `qwen.load(gguf, backend)` 后用 `qwen.generate(token 序列, thinking=...)` 逐个得到输出 token (例子见 `tests/smoke_test.py`)
 - `qwen_tok.py`: tokenizer, 只用标准库: `qwen_tok.load("tokenizer.json")`, `encode(text)` / `decode(ids)` / `token_bytes(id)`

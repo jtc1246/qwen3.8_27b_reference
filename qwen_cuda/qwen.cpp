@@ -32,7 +32,8 @@ const int LK = 16, LV = 48, LHD = 128;
 const int KEY_DIM = LK * LHD, V_DIM = LV * LHD, QKV_DIM = 2 * KEY_DIM + V_DIM;
 const int Q_DIM = N_HEAD * HD * 2, KV_DIM = N_KV * HD, ATT_DIM = N_HEAD * HD;
 const int CHUNK = 1024; // prefill 每批处理的 token 数
-const int NSEQ = 4; // 序列槽数: 最多 4 个请求同时进行 (prefill + decode), 启动时全部分配
+const int NSEQ_MAX = 4; // 序列槽数上限
+int G_nseq = 4; // 序列槽数 (qwen_set_nseq): 最多 G_nseq 个请求同时进行 (prefill + decode), 启动时全部分配
 const int N_REC = 48; // DeltaNet 层数
 const size_t SS_FLOATS = (size_t)LV * LHD * LHD, CS_FLOATS = (size_t)QKV_DIM * 3; // 每层 DeltaNet 状态 [48][128][128] / conv 状态 [10240][3]
 const size_t SLOT_FLOATS = N_REC * (SS_FLOATS + CS_FLOATS); // 每槽状态连续存放: [48 层 DeltaNet][48 层 conv], 共 149.6MiB
@@ -82,14 +83,14 @@ CUfunction G_k_state_dec, G_k_state_zero;
 bool G_xperm = false; // 当前 forward 是 T < 16: GEMV 的输入 (xn/o/att/h) 是 xperm 布局; 只在 prefill 线程和初始化时用
 CUdeviceptr G_d_x, G_d_xn, G_d_out, G_d_qkv, G_d_z, G_d_a, G_d_b, G_d_o, G_d_qg, G_d_k, G_d_v, G_d_att, G_d_g, G_d_u, G_d_h; // matmul 的输入 xn/o/att/h 是 fp16, 其余 fp32
 CUdeviceptr G_d_logits, G_d_hidden, G_d_tok, G_d_mask, G_d_embd, G_d_pos, G_d_inv_freq, G_d_state, G_d_po, G_d_pml, G_d_cv, G_d_qk, G_d_of, G_d_np; // cv/qk/of: DeltaNet 预处理后的 qkv、q·k、未归一化输出 (fp32); np: n_past (int)
-// G_d_*: prefill 的激活缓冲 (CHUNK 个 token); G_d_state: 各槽状态 [NSEQ][SLOT_FLOATS]
-struct DecBuf { // decode (每步 B <= NSEQ 个 token) 的激活缓冲, 与 prefill 分开 (两者同时运行)
+// G_d_*: prefill 的激活缓冲 (CHUNK 个 token); G_d_state: 各槽状态 [G_nseq][SLOT_FLOATS]
+struct DecBuf { // decode (每步 B <= G_nseq 个 token) 的激活缓冲, 与 prefill 分开 (两者同时运行)
     CUdeviceptr x, xn, out, qkv, z, a, b, o, qg, k, v, att, h, cv, qk, of, po, pml, logits, hidden;
-    CUdeviceptr in; // int: tok [NSEQ], pos [NSEQ][3], np [NSEQ], slot [NSEQ]
+    CUdeviceptr in; // int: tok [NSEQ_MAX], pos [NSEQ_MAX][3], np [NSEQ_MAX], slot [NSEQ_MAX]
 } G_e;
-CUgraphExec G_bgraph[2][NSEQ + 1] = {}; // 多序列 decode 的 CUDA Graph, [整卡 / 分区][B], 初始化时全部捕获
+CUgraphExec G_bgraph[2][NSEQ_MAX + 1] = {}; // 多序列 decode 的 CUDA Graph, [整卡 / 分区][B], 初始化时全部捕获
 float* G_logits = nullptr; // pinned host 内存, prefill 的 logits [VOCAB]
-float* G_dlogits = nullptr; // pinned, decode 的 logits [NSEQ][VOCAB]
+float* G_dlogits = nullptr; // pinned, decode 的 logits [G_nseq][VOCAB]
 float* G_cur_logits = nullptr; // 直接模式 (qwen_eval) 最近一次的 logits
 CUdeviceptr G_cur_hidden = 0;
 vector<float> G_hidden;
@@ -120,7 +121,7 @@ struct Slot {
     int wasm = 0, wasm_loaded = 0, think_req = 0; // 本请求用自定义采样 (wasm) / 槽的 wasm 实例还在 (下个请求不用时卸载) / 本请求开了 thinking
     char err[512] = {}; // 本请求出错 (done 为 4) 的原因, 非空表示出错
 };
-Slot G_slots[NSEQ]; // 直接模式 (qwen_eval / qwen_sample / qwen_reset) 用槽 0
+Slot G_slots[NSEQ_MAX]; // 直接模式 (qwen_eval / qwen_sample / qwen_reset) 用槽 0
 std::atomic<uint32_t> G_pf_turn{0}; // 当前可以 prefill 的 ticket
 std::atomic<uint32_t> G_dec_wake{0}; // 有槽进入 decode 时 +1
 std::atomic<int> G_n_dec{0}, G_pf_busy{0}; // decode 中的槽数, 是否有 prefill 在算: 两者都有时各用自己的分区, 否则用整卡
@@ -320,7 +321,7 @@ void forward(int T, CUdeviceptr d_mask, CUdeviceptr d_embd, bool need_logits) { 
 void forward_batch(int B) { // 多序列 decode: B 个槽各 1 个 token (输入在 G_e.in), logits [B][VOCAB]; 只在初始化时被捕获成 CUDA Graph
     G_xperm = true;
     uint64_t ctx = (uint64_t)G_max_ctx, ss = SLOT_FLOATS;
-    CUdeviceptr tok = G_e.in, pos = G_e.in + NSEQ * 4, np = G_e.in + NSEQ * 16, slot = G_e.in + NSEQ * 20;
+    CUdeviceptr tok = G_e.in, pos = G_e.in + NSEQ_MAX * 4, np = G_e.in + NSEQ_MAX * 16, slot = G_e.in + NSEQ_MAX * 20;
     Cu::launch(G_k_embed[G_tok_embd.type], B, 1, 256, G_tok_embd.data, G_tok_embd.rb, tok, (CUdeviceptr)0, (CUdeviceptr)0, G_e.x);
     for (int l = 0; l < N_LAYER; l++) {
         Layer& L = G_layers[l]; // 槽 0 的指针, 批量 kernel 按 slot 偏移
@@ -356,13 +357,13 @@ void decode_step(const int* slots, const int* toks, int B) { // 槽 slots[b] 输
     CUstream st = Cu::G_sts[sid];
     G_dec_st = st;
     Cu::ck(cuCtxSetCurrent(Cu::G_ctxs[sid]), "cuCtxSetCurrent");
-    int in[NSEQ * 6] = {};
+    int in[NSEQ_MAX * 6] = {};
     for (int b = 0; b < B; b++) {
         Slot& S = G_slots[slots[b]];
         in[b] = toks[b];
-        in[NSEQ + b * 3] = in[NSEQ + b * 3 + 1] = in[NSEQ + b * 3 + 2] = S.next_pos;
-        in[NSEQ * 4 + b] = S.n_past;
-        in[NSEQ * 5 + b] = slots[b];
+        in[NSEQ_MAX + b * 3] = in[NSEQ_MAX + b * 3 + 1] = in[NSEQ_MAX + b * 3 + 2] = S.next_pos;
+        in[NSEQ_MAX * 4 + b] = S.n_past;
+        in[NSEQ_MAX * 5 + b] = slots[b];
     }
     Cu::h2d(G_e.in, in, sizeof(in), st);
     Cu::ck(cuGraphLaunch(G_bgraph[part][B], st), "cuGraphLaunch");
@@ -702,9 +703,17 @@ uint16_t f2h_exact(float f) { // 只用于自测: f 必须能被 fp16 精确表�
 extern "C" {
 
 void qwen_set_dec_sm(int n) { G_dec_sm = n; } // 在 qwen_init 之前调用: prefill 和 decode 同时运行时 decode 分区的 SM 数 (其余给 prefill)
-int qwen_nseq() { return NSEQ; }
+int qwen_set_nseq(int n) { // 在 qwen_init 之前调用: 槽数 1 ~ NSEQ_MAX, 返回 0 成功
+    if (n < 1 || n > NSEQ_MAX) {
+        fprintf(stderr, "❌ 槽数 %d 超出范围 1 ~ %d\n", n, NSEQ_MAX);
+        return -1;
+    }
+    G_nseq = n;
+    return 0;
+}
+int qwen_nseq() { return G_nseq; }
 
-int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽的上下文, NSEQ 个槽的 KV 全部预先分配
+int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽的上下文, G_nseq 个槽的 KV 全部预先分配
     if (G_inited) {
         fprintf(stderr, "⚠️ 模型已经加载过\n");
         return 0;
@@ -771,7 +780,7 @@ int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽
     G_tok_embd = get_w("token_embd.weight", D, VOCAB);
     G_output = get_w("output.weight", D, VOCAB);
     G_output_norm = get_f("output_norm.weight", D);
-    G_d_state = Cu::alloc(NSEQ * SLOT_FLOATS * 4);
+    G_d_state = Cu::alloc(G_nseq * SLOT_FLOATS * 4);
     for (int l = 0, rl = 0; l < N_LAYER; l++) { // rl: 第几个 DeltaNet 层
         Layer& L = G_layers[l];
         string p = "blk." + std::to_string(l) + ".";
@@ -802,10 +811,10 @@ int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽
         L.wo = get_w(p + "attn_output.weight", ATT_DIM, D);
         L.q_norm = get_f(p + "attn_q_norm.weight", HD);
         L.k_norm = get_f(p + "attn_k_norm.weight", HD);
-        L.k_cache = Cu::alloc((size_t)NSEQ * max_ctx * KV_DIM); // [槽][max_ctx][1024]
-        L.v_cache = Cu::alloc((size_t)NSEQ * max_ctx * KV_DIM);
-        L.k_scale = Cu::alloc((size_t)NSEQ * max_ctx * 32 * 2);
-        L.v_scale = Cu::alloc((size_t)NSEQ * max_ctx * 32 * 2);
+        L.k_cache = Cu::alloc((size_t)G_nseq * max_ctx * KV_DIM); // [槽][max_ctx][1024]
+        L.v_cache = Cu::alloc((size_t)G_nseq * max_ctx * KV_DIM);
+        L.k_scale = Cu::alloc((size_t)G_nseq * max_ctx * 32 * 2);
+        L.v_scale = Cu::alloc((size_t)G_nseq * max_ctx * 32 * 2);
     }
     float inv_freq[ROT / 2];
     for (int i = 0; i < ROT / 2; i++) inv_freq[i] = 1.0f / powf(THETA, (float)(2 * i) / ROT); // 与 HF 一致用 fp32 计算
@@ -838,35 +847,36 @@ int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽
     G_d_np = Cu::alloc(4);
     G_d_po = Cu::alloc((size_t)ATT_SPLIT * ATT_DIM * 4);
     G_d_pml = Cu::alloc((size_t)ATT_SPLIT * N_HEAD * 8);
-    G_e.x = Cu::alloc((size_t)NSEQ * D * 4);
-    G_e.xn = Cu::alloc((size_t)NSEQ * D * 2);
-    G_e.out = Cu::alloc((size_t)NSEQ * D * 4);
-    G_e.qkv = Cu::alloc((size_t)NSEQ * QKV_DIM * 4);
-    G_e.z = Cu::alloc((size_t)NSEQ * V_DIM * 4);
-    G_e.a = Cu::alloc((size_t)NSEQ * LV * 4);
-    G_e.b = Cu::alloc((size_t)NSEQ * LV * 4);
-    G_e.o = Cu::alloc((size_t)NSEQ * V_DIM * 2);
-    G_e.qg = Cu::alloc((size_t)NSEQ * Q_DIM * 4);
-    G_e.k = Cu::alloc((size_t)NSEQ * KV_DIM * 4);
-    G_e.v = Cu::alloc((size_t)NSEQ * KV_DIM * 4);
-    G_e.att = Cu::alloc((size_t)NSEQ * ATT_DIM * 2);
-    G_e.h = Cu::alloc((size_t)NSEQ * FF * 2);
-    G_e.cv = Cu::alloc((size_t)NSEQ * QKV_DIM * 4);
-    G_e.qk = Cu::alloc((size_t)NSEQ * LK * 4);
-    G_e.of = Cu::alloc((size_t)NSEQ * V_DIM * 4);
-    G_e.po = Cu::alloc((size_t)NSEQ * ATT_SPLIT * ATT_DIM * 4);
-    G_e.pml = Cu::alloc((size_t)NSEQ * ATT_SPLIT * N_HEAD * 8);
-    G_e.logits = Cu::alloc((size_t)NSEQ * VOCAB * 4);
+    G_e.x = Cu::alloc((size_t)G_nseq * D * 4);
+    G_e.xn = Cu::alloc((size_t)G_nseq * D * 2);
+    G_e.out = Cu::alloc((size_t)G_nseq * D * 4);
+    G_e.qkv = Cu::alloc((size_t)G_nseq * QKV_DIM * 4);
+    G_e.z = Cu::alloc((size_t)G_nseq * V_DIM * 4);
+    G_e.a = Cu::alloc((size_t)G_nseq * LV * 4);
+    G_e.b = Cu::alloc((size_t)G_nseq * LV * 4);
+    G_e.o = Cu::alloc((size_t)G_nseq * V_DIM * 2);
+    G_e.qg = Cu::alloc((size_t)G_nseq * Q_DIM * 4);
+    G_e.k = Cu::alloc((size_t)G_nseq * KV_DIM * 4);
+    G_e.v = Cu::alloc((size_t)G_nseq * KV_DIM * 4);
+    G_e.att = Cu::alloc((size_t)G_nseq * ATT_DIM * 2);
+    G_e.h = Cu::alloc((size_t)G_nseq * FF * 2);
+    G_e.cv = Cu::alloc((size_t)G_nseq * QKV_DIM * 4);
+    G_e.qk = Cu::alloc((size_t)G_nseq * LK * 4);
+    G_e.of = Cu::alloc((size_t)G_nseq * V_DIM * 4);
+    G_e.po = Cu::alloc((size_t)G_nseq * ATT_SPLIT * ATT_DIM * 4);
+    G_e.pml = Cu::alloc((size_t)G_nseq * ATT_SPLIT * N_HEAD * 8);
+    G_e.logits = Cu::alloc((size_t)G_nseq * VOCAB * 4);
     G_e.hidden = Cu::alloc((size_t)(N_LAYER + 1) * D * 4);
-    G_e.in = Cu::alloc(NSEQ * 6 * 4);
+    G_e.in = Cu::alloc(NSEQ_MAX * 6 * 4);
     Cu::ck(cuMemHostAlloc((void**)&G_logits, (size_t)VOCAB * 4, CU_MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc"); // PORTABLE: 在 green context 的 stream 上也按 pinned 处理
-    Cu::ck(cuMemHostAlloc((void**)&G_dlogits, (size_t)NSEQ * VOCAB * 4, CU_MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc");
+    Cu::ck(cuMemHostAlloc((void**)&G_dlogits, (size_t)G_nseq * VOCAB * 4, CU_MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc");
     memset(G_logits, 0, (size_t)VOCAB * 4);
-    memset(G_dlogits, 0, (size_t)NSEQ * VOCAB * 4);
+    memset(G_dlogits, 0, (size_t)G_nseq * VOCAB * 4);
     G_cur_logits = G_logits;
     G_cur_hidden = G_d_hidden;
     G_hidden.resize((size_t)(N_LAYER + 1) * D);
-    for (Slot& S : G_slots) {
+    for (int s = 0; s < G_nseq; s++) {
+        Slot& S = G_slots[s];
         S.out = new int[max_ctx];
         S.work = new float[VOCAB];
         S.idx = new int[VOCAB];
@@ -874,9 +884,9 @@ int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽
         S.p = new double[VOCAB];
     }
     Cu::ck(cuStreamSynchronize(Cu::G_stream), "cuStreamSynchronize");
-    for (int part = 0; part < 2; part++) { // decode 的 CUDA Graph: 整卡 / 分区 x B = 1..NSEQ, 全部在这里捕获 (之后 decode 线程只重放, 不 launch)
+    for (int part = 0; part < 2; part++) { // decode 的 CUDA Graph: 整卡 / 分区 x B = 1..G_nseq, 全部在这里捕获 (之后 decode 线程只重放, 不 launch)
         Cu::use(part ? Cu::ST_DEC_PART : Cu::ST_DEC);
-        for (int B = 1; B <= NSEQ; B++) {
+        for (int B = 1; B <= G_nseq; B++) {
             CUgraph g;
             Cu::ck(cuStreamBeginCapture(Cu::G_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL), "cuStreamBeginCapture");
             forward_batch(B);
@@ -891,7 +901,7 @@ int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽
     Cu::ck(cuStreamSynchronize(Cu::G_stream), "cuStreamSynchronize");
     Cu::ck(cuMemGetInfo(&free_b, &total_b), "cuMemGetInfo");
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "✅ 模型初始化完成, %d 个槽, 每槽最大上下文 %d, 显存已用 %.2f / %.2f GB, 耗时 %.1fs\n", NSEQ, max_ctx, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, sec);
+    fprintf(stderr, "✅ 模型初始化完成, %d 个槽, 每槽最大上下文 %d, 显存已用 %.2f / %.2f GB, 耗时 %.1fs\n", G_nseq, max_ctx, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, sec);
     return 0;
 }
 
@@ -1106,7 +1116,7 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
     for (uint32_t t; (t = G_pf_turn.load()) != (uint32_t)ticket;) fwait(G_pf_turn, t);
     auto t0 = std::chrono::steady_clock::now();
     int ret = 0;
-    if (!G_inited || sq < 0 || sq >= NSEQ || G_slots[sq].state.load() || n <= 0 || n >= G_max_ctx || max_new < 1 || n_stop < 0 || n_stop > 8) {
+    if (!G_inited || sq < 0 || sq >= G_nseq || G_slots[sq].state.load() || n <= 0 || n >= G_max_ctx || max_new < 1 || n_stop < 0 || n_stop > 8) {
         fprintf(stderr, "❌ qwen_prefill 参数错误: 槽 %d, prompt %d (每槽上下文 %d), max_new %d, 停止 token %d 个\n", sq, n, G_max_ctx, max_new, n_stop);
         ret = -1;
     } else if (check_tokens(tokens, n, embd_mask)) {
@@ -1245,8 +1255,8 @@ void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线�
     };
     while (true) {
         uint32_t w = G_dec_wake.load();
-        int slots[NSEQ], toks[NSEQ], B = 0;
-        for (int s = 0; s < NSEQ; s++) {
+        int slots[NSEQ_MAX], toks[NSEQ_MAX], B = 0;
+        for (int s = 0; s < G_nseq; s++) {
             Slot& S = G_slots[s];
             if (!S.state.load()) continue;
             if (S.cancel.load()) {
@@ -1265,7 +1275,7 @@ void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线�
             continue;
         }
         decode_step(slots, toks, B);
-        int samp[NSEQ]; // 有自定义采样时: 先提交各槽的 wasm 采样 (各自的 worker 线程并行), 内置采样的槽在本线程算, 最后收齐; 没有时走原来的逐槽采样
+        int samp[NSEQ_MAX]; // 有自定义采样时: 先提交各槽的 wasm 采样 (各自的 worker 线程并行), 内置采样的槽在本线程算, 最后收齐; 没有时走原来的逐槽采样
         bool par = false;
         for (int b = 0; b < B; b++) par |= G_slots[slots[b]].wasm && !G_slots[slots[b]].c_final;
         if (par) {
@@ -1324,7 +1334,8 @@ int qwen_cache_init(const char* dir, int quant_threads) { // 在 qwen_init 之�
     if (!G_inited || !Cache::init(dir, G_model_id, SLOT_FLOATS * 4, G_max_ctx, quant_threads)) return -1;
     G_mbuf = (char*)Sys::amap(Cache::MBUF + 1);
     G_segbuf = (int*)Sys::amap((size_t)Cache::G_max_segs * 4);
-    for (Slot& S : G_slots) {
+    for (int s = 0; s < G_nseq; s++) {
+        Slot& S = G_slots[s];
         Cache::Plan* P = new (Sys::amap(sizeof(Cache::Plan))) Cache::Plan();
         const int M = Cache::MAXP;
         P->pos = (int*)Sys::amap((size_t)M * 4);
@@ -1361,7 +1372,7 @@ int64_t qwen_state_codec_test(const float* x, float* out_cpu, float* out_gpu, in
     uint64_t hdr[2];
     memcpy(hdr, c + 8, 16);
     Cu::use(Cu::ST_PF);
-    CUdeviceptr d_out = fp(G_d_state, 3 * SLOT_FLOATS); // 借用槽 3 的状态
+    CUdeviceptr d_out = fp(G_d_state, (G_nseq - 1) * SLOT_FLOATS); // 借用最后一个槽的状态
     Cu::h2d(G_d_g, c, bytes);
     Cu::launch(G_k_state_dec, (unsigned)((n + 255) / 256), 1, 256, G_d_g + Codec::off_amax(), G_d_g + Codec::off_idx(n), G_d_g + Codec::off_code(n), (uint64_t)n, d_out);
     if (hdr[1]) Cu::launch(G_k_state_zero, (unsigned)((hdr[1] + 255) / 256), 1, 256, G_d_g + Codec::off_zero(n), (uint64_t)hdr[1], d_out);

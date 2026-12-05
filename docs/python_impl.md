@@ -43,7 +43,7 @@ OpenAI 兼容服务 (单个后端)。
 ### 3.3 并发
 
 - cpu / npu: 推理是单序列, 并发请求在 python 排队串行处理 (不进 C++), 不会报错; npu 后端模型用 `--st` 指定 (RedHatAI INT4 的 `model.safetensors`), 默认 `--ctx` 262144, 不支持前缀缓存和自定义采样
-- cuda: 最多 4 个请求同时进行, 更多的按到达顺序排队; 输入 (prefill) 按到达顺序逐个算, 输出 (decode) 所有请求每步一起算; prefill 和 decode 同时运行时按 SM 分区 (`--dec-ratio`, decode 默认占 0.31, 本卡 156 SM 时为 48 个, 其余给 prefill), 只有一种时用整卡。同一请求 (固定 seed) 单独跑和并发跑的输出完全相同
+- cuda: 最多 `--nseq` (默认 4) 个请求同时进行, 更多的按到达顺序排队; 输入 (prefill) 按到达顺序逐个算, 输出 (decode) 所有请求每步一起算; prefill 和 decode 同时运行时按 SM 分区 (`--dec-ratio`, decode 默认占 0.31, 本卡 156 SM 时为 48 个, 其余给 prefill), 只有一种时用整卡。同一请求 (固定 seed) 单独跑和并发跑的输出完全相同
 
 ### 3.4 拼 prompt (`build_tokens`)
 

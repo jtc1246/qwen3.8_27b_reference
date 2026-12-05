@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # OpenAI 兼容 chat completions 服务: 支持图片、system、函数调用 (tools, 它的存在与否是唯一开关)、temperature、seed、thinking 控制, 其余参数忽略
 # cpu / npu: C++ 推理是单序列全局状态, 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错 (npu 是昇腾双芯张量并行, 模型用 --st 指定, 不支持前缀缓存和自定义采样; 视觉塔有 CUDA 用 CUDA, 否则 CPU)
-# cuda: 引擎模式, 最多 qwen.nseq() (4) 个请求同时进行: 超出的在 python 按到达顺序排队; prefill 在 C++ 里按顺序逐个算, decode 所有序列每步一起算, 两者同时跑时按 SM 分区
+# cuda: 引擎模式, 最多 qwen.nseq() (--nseq, 默认 4) 个请求同时进行: 超出的在 python 按到达顺序排队; prefill 在 C++ 里按顺序逐个算, decode 所有序列每步一起算, 两者同时跑时按 SM 分区
 # --type 选择后端 (qwen.LIBS), cuda 时视觉塔也在 GPU 上; 视觉塔输出按图片原始字节的 sha256 缓存在内存 (LRU)
 import os, re, sys, io, json, time, uuid, codecs, fcntl, shlex, base64, random, ctypes, shutil, sqlite3, hashlib, argparse, threading, contextlib
 from collections import OrderedDict, deque
@@ -888,6 +888,7 @@ def main():
     p.add_argument("--threads", type=int, default=16, help="cpu 后端的推理线程数, 以及 torch (CPU 上的视觉塔、预处理) 的线程数")
     p.add_argument("--device", type=int, default=0, help="cuda 的 GPU 编号 / npu 的 NPU 编号 (用 device 和 device+1 两颗)")
     p.add_argument("--ctx", type=int, default=None, help="最大上下文 (prompt + 输出), 默认 cpu 32768, cuda / npu 262144; cuda 是每个槽的上下文, 启动时分配全部槽的 KV")
+    p.add_argument("--nseq", type=int, default=4, help="cuda: 槽数 (最多同时进行的请求数, 1 ~ 4, 更多的排队), 每个槽都按 --ctx 预分配 KV (262144 时约 8.65GB / 槽)")
     p.add_argument("--dec-ratio", type=float, default=0.31, help="cuda: prefill 和 decode 同时运行时 decode 分区占的 SM 比例 (其余给 prefill), 取最近的可用值 (偶数个, 两边都至少 8 个), 本卡 156 SM 时 0.31 为 48 个")
     p.add_argument("--max-image-pixels", type=int, default=16777216, help="单张图片最大像素数 (约每 1024 像素 1 个 token), 默认与官方 preprocessor_config 相同 (16777216), 0 也表示用官方配置")
     p.add_argument("--model-name", default="qwen3.8-27b", help="模型名前缀, 对外返回的名称是 {model-name}-{type}; 请求里的 model 不校验")
@@ -922,7 +923,7 @@ def main():
         wasm_sampler.init(G_args.sampler_rootfs, os.path.join(G_cache_dir, "wasm") if G_cache_dir else None, G_args.wasm_tmp_dir) # 编译缓存放在前缀缓存目录里 (前缀缓存只认两位十六进制的子目录, 不受影响)
         if G_args.sampler_rootfs:
             log(f"ℹ️ 自定义采样: 编译镜像 {wasm_sampler.G_image}, 编译缓存 {wasm_sampler.G_dir}, 临时目录 {wasm_sampler.G_tmp}")
-    qwen.load(model_path, G_args.type, G_args.threads, G_args.device, G_args.ctx, dec_sm if G_args.type == "cuda" else None, G_cache_dir, G_args.cache_threads)
+    qwen.load(model_path, G_args.type, G_args.threads, G_args.device, G_args.ctx, dec_sm if G_args.type == "cuda" else None, G_cache_dir, G_args.cache_threads, G_args.nseq if G_args.type == "cuda" else None)
     if G_args.type == "cuda":
         G_pool = SlotPool(qwen.nseq())
         qwen.engine_start()

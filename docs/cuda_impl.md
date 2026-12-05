@@ -82,7 +82,7 @@ lm_head 用同一个 `k_mm_q6_k` (T = 1); logits 拷回 pinned host 内存后, �
 
 ### 4.1 多序列 (引擎模式)
 
-- 4 个槽, 最多 4 个请求同时进行 (prefill + decode)。更多的请求在 python (`server.py` 的 `SlotPool`) 按到达顺序排队, 不进 C++; 拿到槽位时按顺序发 ticket
+- 槽数启动时设置 (`qwen_set_nseq`, server 的 `--nseq`, 默认 4, 上限 4), 最多这么多个请求同时进行 (prefill + decode), KV / 状态 / decode 缓冲 / CUDA Graph 都只按实际槽数分配。更多的请求在 python (`server.py` 的 `SlotPool`) 按到达顺序排队, 不进 C++; 拿到槽位时按顺序发 ticket
 - `qwen_prefill(槽, ticket, ...)`: 在调用线程 (请求的 HTTP 线程) 上执行, 先按 ticket 顺序等前面的 prefill 算完 (FIFO, 同时只有一个 prefill), 清空槽状态, 逐 chunk prefill, 采样第一个 token 后把槽交给 decode 循环。每个 chunk 重新选 stream: 有 decode 在跑时用 prefill 分区, 否则整卡; 换 stream 前同步上一个 chunk
 - `qwen_decode_loop`: 由一个 python 线程调用, 不返回。每步把所有 decode 中的槽一起算 (进度对齐), 有 prefill 在算时用 decode 分区, 否则整卡; 采样 (各槽自己的参数、seed、历史) 后写入槽的输出数组, 遇到停止 token / 长度上限 / 取消时结束该槽
 - `qwen_next(槽, buf, cap)`: 等新 token, 返回已生成但还没读的 (可能多个), 结束且读完返回 0; `qwen_cancel` 设取消标志, 之后仍要读到 0 才能复用槽

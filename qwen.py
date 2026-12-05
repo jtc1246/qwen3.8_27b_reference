@@ -19,9 +19,9 @@ def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 
-def load(gguf_path, backend="cpu", n_threads=16, device=0, max_ctx=32768, dec_sm=None, cache_dir=None, cache_threads=8):
+def load(gguf_path, backend="cpu", n_threads=16, device=0, max_ctx=32768, dec_sm=None, cache_dir=None, cache_threads=8, nseq=None):
     # backend: LIBS 的 key; n_threads 只对 cpu 有效, device 对 cuda (GPU 编号) 和 npu (NPU 编号, 用 device 和 device+1 两颗) 有效
-    # cuda: max_ctx 是每个槽的上下文 (qwen_nseq() 个槽的 KV 全部预先分配); dec_sm: prefill 和 decode 同时运行时 decode 分区的 SM 数, None 用 C++ 默认值
+    # cuda: max_ctx 是每个槽的上下文 (qwen_nseq() 个槽的 KV 全部预先分配); dec_sm: prefill 和 decode 同时运行时 decode 分区的 SM 数, None 用 C++ 默认值; nseq: 槽数 (最多同时进行的请求数), None 用 C++ 默认值 (4)
     # cache_dir: 前缀缓存目录 (CACHE_BACKENDS 里的后端, 调用方已检查并加锁, 其中 tmp/ 已清空), cache_threads: 后台量化 state 的线程数
     global G_lib, G_backend
     if G_lib is not None:
@@ -54,6 +54,8 @@ def load(gguf_path, backend="cpu", n_threads=16, device=0, max_ctx=32768, dec_sm
         lib.qwen_cancel.argtypes = [ctypes.c_int]
         if dec_sm:
             lib.qwen_set_dec_sm(dec_sm)
+        if nseq is not None and lib.qwen_set_nseq(nseq) != 0:
+            raise ValueError(f"❌ 不支持的槽数 {nseq}")
     if lib.qwen_init(gguf_path.encode(), n_threads if backend == "cpu" else device, max_ctx) != 0: # 第二个参数: cpu 是线程数, cuda 是 GPU 编号
         raise RuntimeError(f"❌ 模型加载失败: {gguf_path}")
     if cache_dir is not None and lib.qwen_cache_init(cache_dir.encode(), cache_threads) != 0:
