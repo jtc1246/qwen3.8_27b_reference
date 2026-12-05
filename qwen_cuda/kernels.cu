@@ -37,12 +37,35 @@ __device__ __forceinline__ uint16_t q6_d(const uint8_t* row, int sb) { return ld
 // tensor core: D = A(16x16, fp16, 行优先) * B(16x8, fp16, 列优先) + C (fp32). lane = 4g + t
 // a0: (g, 2t..2t+1), a1: (g+8, 2t..), a2: (g, 8+2t..), a3: (g+8, 8+2t..); b0: (k = 2t.., n = g), b1: (k = 8+2t.., n = g); c0/c1: (g, 2t..), c2/c3: (g+8, 2t..)
 __device__ __forceinline__ void mma16816(float& c0, float& c1, float& c2, float& c3, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif __CUDA_ARCH__ >= 750 // 拆成两条 m16n8k8: k 0-7 是 a0/a1/b0, k 8-15 是 a2/a3/b1, 布局相同
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};" : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3) : "r"(a0), "r"(a1), "r"(b0));
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};" : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3) : "r"(a2), "r"(a3), "r"(b1));
+#else // sm_70 没有对应指令: shuffle 取 A 的行 g / g+8 和 B 的列 2t / 2t+1, fp32 FMA
+    int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    auto f2 = [](uint32_t u) { return __half22float2(*(half2*)&u); };
+#pragma unroll
+    for (int i = 0; i < 4; i++) { // A 行 g 的 k 2i.. / 8+2i.. 在 lane 4g+i; B 列 n 的 k 2i.. / 8+2i.. 在 lane 4n+i
+        float2 x0 = f2(__shfl_sync(0xffffffffu, a0, 4 * g + i)), x1 = f2(__shfl_sync(0xffffffffu, a1, 4 * g + i)), x2 = f2(__shfl_sync(0xffffffffu, a2, 4 * g + i)), x3 = f2(__shfl_sync(0xffffffffu, a3, 4 * g + i));
+        float2 p0 = f2(__shfl_sync(0xffffffffu, b0, 8 * t + i)), p1 = f2(__shfl_sync(0xffffffffu, b1, 8 * t + i)), q0 = f2(__shfl_sync(0xffffffffu, b0, 8 * t + 4 + i)), q1 = f2(__shfl_sync(0xffffffffu, b1, 8 * t + 4 + i));
+        c0 += x0.x * p0.x + x0.y * p0.y + x2.x * p1.x + x2.y * p1.y;
+        c1 += x0.x * q0.x + x0.y * q0.y + x2.x * q1.x + x2.y * q1.y;
+        c2 += x1.x * p0.x + x1.y * p0.y + x3.x * p1.x + x3.y * p1.y;
+        c3 += x1.x * q0.x + x1.y * q0.y + x3.x * q1.x + x3.y * q1.y;
+    }
+#endif
 }
 
 __device__ __forceinline__ uint32_t movt(uint32_t x) { // warp 内 8x8 fp16 矩阵转置: lane (g, t) 持有 (行 g, 列 2t..2t+1), 返回转置后同位置的元素
     uint32_t y;
+#if __CUDA_ARCH__ >= 750
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+#else // 元素 (r, c) 在 lane 4r + c/2 的第 c%2 个 half: 取 (2t, g) 和 (2t+1, g)
+    int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, sh = (g & 1) * 16;
+    uint32_t lo = __shfl_sync(0xffffffffu, x, 8 * t + g / 2), hi = __shfl_sync(0xffffffffu, x, 8 * t + 4 + g / 2);
+    y = ((lo >> sh) & 0xFFFF) | (((hi >> sh) & 0xFFFF) << 16);
+#endif
     return y;
 }
 
@@ -307,8 +330,14 @@ template <int NTT> __device__ __forceinline__ void gemv_row_rt(int type, const u
 constexpr int GB_M = 64, GB_N = 64, GB_K = 64, GS = GB_K + 8; // tensor core GEMM 的 block tile (行 x token x k) 与 smem 行跨度 (half, 补 8 个防 bank 冲突)
 
 __device__ __forceinline__ void ldm4(uint32_t* r, const __half* p) { // ldmatrix x4: lane l 提供第 l/8 个 8x8 矩阵第 l%8 行的地址
+#if __CUDA_ARCH__ >= 750
     uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else // lane (g, t) 取第 i 个矩阵第 g 行 (地址在 lane 8i+g) 的列 2t..2t+1
+    int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int i = 0; i < 4; i++) r[i] = *(const uint32_t*)((const __half*)__shfl_sync(0xffffffffu, (unsigned long long)p, 8 * i + (lane >> 2)) + (lane & 3) * 2);
+#endif
 }
 
 // prefill 的矩阵乘 (tensor core, fp16 输入, fp32 累加): y[t][n] = sum_k W[n][k] * x[t][k]
@@ -514,10 +543,22 @@ extern "C" __global__ void __launch_bounds__(128) k_dn_prep_b(const float* qkv, 
 constexpr int DN_TT = 16, DN_KS = 36; // k_dn_rec 每批预取的 token 数; k/q 每个 32 行的行段在 smem 中占 36 个 float (防 bank 冲突)
 
 __device__ __forceinline__ void cp_async(void* dst, const void* src, int bytes) { // global -> smem 异步拷贝 (4 / 16 字节)
+#if __CUDA_ARCH__ >= 800
     uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
     if (bytes == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(src));
     else asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(d), "l"(src));
+#else // 没有 cp.async: 同步拷贝, commit / wait 为空
+    if (bytes == 16) *(uint4*)dst = *(const uint4*)src;
+    else *(uint32_t*)dst = *(const uint32_t*)src;
+#endif
 }
+#if __CUDA_ARCH__ >= 800
+#define CP_COMMIT() asm volatile("cp.async.commit_group;")
+#define CP_WAIT(n) asm volatile("cp.async.wait_group " #n ";")
+#else
+#define CP_COMMIT()
+#define CP_WAIT(n)
+#endif
 
 // Gated DeltaNet 递推 (输入已由 k_dn_prep 处理), 状态和计算都是 fp32. grid (48 个 v 头, 4), block 128, 每个 block 32 列
 // lane = 4 * 列 + 行段 r, 线程在寄存器里持有 S[32r .. 32r+31][j]; 每个 token (S 为旧状态):
@@ -552,7 +593,7 @@ __device__ __forceinline__ void dn_rec_body(const float* qkv, float* cstate, con
             int tt = tid / 3, w = tid % 3;
             cp_async(&sc[bi][tt][w], w == 0 ? b + (tb + tt) * LV + h : (w == 1 ? a + (tb + tt) * LV + h : qk + (tb + tt) * LK + kh), 4);
         }
-        asm volatile("cp.async.commit_group;");
+        CP_COMMIT();
     };
     float* S = state + (size_t)h * LHD * LHD;
     float s[32];
@@ -562,9 +603,9 @@ __device__ __forceinline__ void dn_rec_body(const float* qkv, float* cstate, con
     for (int tb = 0, bi = 0; tb < T; tb += DN_TT, bi ^= 1) {
         if (tb + DN_TT < T) {
             load(bi ^ 1, tb + DN_TT);
-            asm volatile("cp.async.wait_group 1;");
+            CP_WAIT(1);
         } else {
-            asm volatile("cp.async.wait_group 0;");
+            CP_WAIT(0);
         }
         __syncthreads();
         int n = min(DN_TT, T - tb);
@@ -673,8 +714,18 @@ extern "C" __global__ void __launch_bounds__(256) k_qk_rope_b(float* qg, const f
 constexpr int FA_Q = 64, FA_K = 32, FS = HD + 8; // prefill flash attention: 每 block 64 个 query, 每次 32 个 key, smem 行跨度 (half)
 
 __device__ __forceinline__ void ldm4t(uint32_t* r, const __half* p) { // ldmatrix x4 + 转置
+#if __CUDA_ARCH__ >= 750
     uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else // lane (g, t) 取第 i 个矩阵 (行 2t, 列 g) 和 (行 2t+1, 列 g), 行地址在 lane 8i+2t / 8i+2t+1
+    int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const __half* p0 = (const __half*)__shfl_sync(0xffffffffu, (unsigned long long)p, 8 * i + 2 * t);
+        const __half* p1 = (const __half*)__shfl_sync(0xffffffffu, (unsigned long long)p, 8 * i + 2 * t + 1);
+        r[i] = h2u(__halves2half2(p0[g], p1[g]));
+    }
+#endif
 }
 
 // prefill (T > 1) 因果 GQA 注意力 + 输出门控, flash attention + tensor core (fp16 输入, fp32 累加)
@@ -683,7 +734,11 @@ __device__ __forceinline__ void ldm4t(uint32_t* r, const __half* p) { // ldmatri
 // S = Q·Kᵀ (16x32), online softmax (fp32), P 转 fp16 后 O += P·V (16x256), V 用 ldmatrix.trans 得到 B fragment
 extern "C" __global__ void __launch_bounds__(128) k_attn_pf(const float* qg, const int8_t* kc, const int8_t* vc, const __half* ks, const __half* vs, __half* att, int n_past, int T) {
     extern __shared__ __align__(16) __half smem[];
+#if __CUDA_ARCH__ >= 800
     __half *sq = smem, *skb = sq + FA_Q * FS, *svb = skb + 2 * FA_K * FS;
+#else
+    __half *sq = smem, *skb = sq + FA_Q * FS;
+#endif
     int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
     int t0 = blockIdx.x * FA_Q, h = blockIdx.y, kvh = h / (N_HEAD / N_KV);
     for (int i = tid; i < FA_Q * HD / 4; i += 128) { // q 转 fp16 写 smem, 超出 T 的行写 0
@@ -719,13 +774,21 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_pf(const float* qg, con
     };
     fetch(kc, ks, 0);
     store(skb);
+#if __CUDA_ARCH__ >= 800
     fetch(vc, vs, 0);
     store(svb);
+#endif
     for (int kb = 0, bi = 0; kb < nk; kb += FA_K, bi ^= 1) {
         bool more = kb + FA_K < nk;
+#if __CUDA_ARCH__ >= 800
         if (more) fetch(kc, ks, kb + FA_K); // 下一轮的 K 在算本轮 Q·Kᵀ 时读取
         __syncthreads(); // 本轮 K/V 已写入 smem, 且所有线程都算完了上一轮 (另一个缓冲可以覆盖); 第一轮: sq 也写完了
         const __half *sk = skb + bi * FA_K * FS, *sv = svb + bi * FA_K * FS;
+#else // smem 只有 sq + 一个 [32][FS] (FA_SMEM_S): K、V 轮流用同一块, 不双缓冲
+        fetch(vc, vs, kb); // 本轮的 V 在算 Q·Kᵀ 时读取
+        __syncthreads();
+        const __half *sk = skb, *sv = skb;
+#endif
         float s[4][4] = {}; // s[ni]: key kb + 8ni + 2t + {0,1}; [0..1] 是 qp0 行, [2..3] 是 qp1 行
 #pragma unroll
         for (int kk = 0; kk < HD; kk += 16) {
@@ -739,10 +802,17 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_pf(const float* qg, con
                 mma16816(s[nj * 2 + 1][0], s[nj * 2 + 1][1], s[nj * 2 + 1][2], s[nj * 2 + 1][3], a[0], a[1], a[2], a[3], b[2], b[3]);
             }
         }
+#if __CUDA_ARCH__ >= 800
         if (more) {
             store(skb + (bi ^ 1) * FA_K * FS);
             fetch(vc, vs, kb + FA_K); // 下一轮的 V 在算 softmax 和 P·V 时读取
         }
+#else
+        __syncthreads(); // K 读完才能写 V
+        store(skb);
+        if (more) fetch(kc, ks, kb + FA_K);
+        __syncthreads();
+#endif
         float mx0 = m0, mx1 = m1;
 #pragma unroll
         for (int ni = 0; ni < 4; ni++)
@@ -780,7 +850,12 @@ extern "C" __global__ void __launch_bounds__(128) k_attn_pf(const float* qg, con
                 mma16816(o[dp * 2 + 1][0], o[dp * 2 + 1][1], o[dp * 2 + 1][2], o[dp * 2 + 1][3], pa0, pa1, pa2, pa3, b[2], b[3]);
             }
         }
+#if __CUDA_ARCH__ >= 800
         if (more) store(svb + (bi ^ 1) * FA_K * FS);
+#else
+        __syncthreads(); // V 读完才能写下一轮的 K
+        if (more) store(skb);
+#endif
     }
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);

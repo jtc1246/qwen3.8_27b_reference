@@ -50,15 +50,25 @@ void init(int device, const void* image, int dec_sm) { // dec_sm: decode 分区�
     gp[1].coscheduledSmCount = 2;
     gp[1].flags = CU_DEV_SM_RESOURCE_GROUP_BACKFILL;
     ck(cuDeviceGetDevResource(dev, &all_res, CU_DEV_RESOURCE_TYPE_SM), "cuDeviceGetDevResource");
-    ck(cuDevSmResourceSplit(res, 2, &all_res, nullptr, 0, gp), "cuDevSmResourceSplit");
-    for (int i = 0; i < 2; i++) {
+    typedef CUresult (*SplitFn)(CUdevResource*, unsigned int, const CUdevResource*, CUdevResource*, unsigned int, CU_DEV_SM_RESOURCE_GROUP_PARAMS*);
+    SplitFn split = nullptr; // 新驱动才有, 不直接链接 (否则老驱动上 so 加载失败)
+    CUdriverProcAddressQueryResult qr;
+    if (cuGetProcAddress("cuDevSmResourceSplit", (void**)&split, ver, CU_GET_PROC_ADDRESS_DEFAULT, &qr) != CUDA_SUCCESS) split = nullptr;
+    unsigned nb = 1;
+    CUresult r = split ? split(res, 2, &all_res, nullptr, 0, gp) : cuDevSmResourceSplitByCount(&res[0], &nb, &all_res, &res[1], 0, dec_sm); // 老驱动: decode 分 dec_sm 个, 其余给 prefill
+    for (int i = 0; r == CUDA_SUCCESS && i < 2; i++) {
         int sid = i ? ST_PF_PART : ST_DEC_PART;
         CUdevResourceDesc desc;
         CUgreenCtx gctx;
-        ck(cuDevResourceGenerateDesc(&desc, &res[i], 1), "cuDevResourceGenerateDesc");
-        ck(cuGreenCtxCreate(&gctx, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM), "cuGreenCtxCreate");
-        ck(cuCtxFromGreenCtx(&G_ctxs[sid], gctx), "cuCtxFromGreenCtx");
-        ck(cuGreenCtxStreamCreate(&G_sts[sid], gctx, CU_STREAM_NON_BLOCKING, 0), "cuGreenCtxStreamCreate");
+        if ((r = cuDevResourceGenerateDesc(&desc, &res[i], 1)) || (r = cuGreenCtxCreate(&gctx, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM)) || (r = cuCtxFromGreenCtx(&G_ctxs[sid], gctx))) break;
+        r = cuGreenCtxStreamCreate(&G_sts[sid], gctx, CU_STREAM_NON_BLOCKING, 0);
+    }
+    if (r != CUDA_SUCCESS) { // green context 不可用: 分区 stream 也用整卡, prefill 和 decode 同时运行时不隔离 SM
+        fprintf(stderr, "⚠️ green context 不可用 (%d), prefill 和 decode 同时运行时不分区\n", (int)r);
+        G_ctxs[ST_PF_PART] = G_ctxs[ST_DEC_PART] = G_ctx;
+        ck(cuStreamCreate(&G_sts[ST_PF_PART], CU_STREAM_NON_BLOCKING), "cuStreamCreate");
+        ck(cuStreamCreate(&G_sts[ST_DEC_PART], CU_STREAM_NON_BLOCKING), "cuStreamCreate");
+        res[0].sm.smCount = res[1].sm.smCount = all_res.sm.smCount;
     }
     G_stream = G_sts[ST_PF];
     fprintf(stderr, "ℹ️ GPU %d: %s, sm_%d%d, 驱动 CUDA %d.%d, 共 %u 个 SM, prefill 和 decode 同时运行时分别用 %u / %u 个\n", device, name, cc_major, cc_minor, ver / 1000, ver % 1000 / 10, all_res.sm.smCount, res[1].sm.smCount, res[0].sm.smCount);

@@ -39,6 +39,7 @@ const size_t SS_FLOATS = (size_t)LV * LHD * LHD, CS_FLOATS = (size_t)QKV_DIM * 3
 const size_t SLOT_FLOATS = N_REC * (SS_FLOATS + CS_FLOATS); // 每槽状态连续存放: [48 层 DeltaNet][48 层 conv], 共 149.6MiB
 const int ATT_SPLIT = 78; // decode 注意力沿序列最多切的段数, 与 kernels.cu 一致
 const int FA_SMEM = (64 + 4 * 32) * (HD + 8) * 2; // k_attn_pf 的动态 smem: sq [64][264] + sk/sv [2][32][264] (fp16), 101376 字节
+const int FA_SMEM_S = (64 + 32) * (HD + 8) * 2; // sm_80 以下的 k_attn_pf (K/V 共用一块, 不双缓冲): 50688 字节
 const float THETA = 1e7f;
 
 struct Weight {
@@ -67,7 +68,7 @@ CUdeviceptr G_dbase = 0;
 Layer G_layers[N_LAYER];
 Weight G_tok_embd, G_output;
 CUdeviceptr G_output_norm = 0;
-int G_max_ctx = 0, G_dec_sm = 78; // G_max_ctx: 每槽上下文; G_dec_sm: prefill 和 decode 同时运行时 decode 分区的 SM 数
+int G_max_ctx = 0, G_dec_sm = 78, G_fa_smem = FA_SMEM; // G_max_ctx: 每槽上下文; G_dec_sm: prefill 和 decode 同时运行时 decode 分区的 SM 数
 bool G_inited = false;
 uint64_t G_rng = 0x853c49e6748fea9bULL;
 struct MmGroup { // 与 kernels.cu 的 MmGroup 布局一致
@@ -298,7 +299,7 @@ void forward(int T, CUdeviceptr d_mask, CUdeviceptr d_embd, bool need_logits) { 
                 Cu::launch(G_k_attn_dec, N_KV, ATT_SPLIT, 128, G_d_qg, L.k_cache, L.v_cache, L.k_scale, L.v_scale, G_d_po, G_d_pml, G_d_np);
                 Cu::launch(G_k_attn_merge, N_HEAD, 1, 256, G_d_qg, G_d_po, G_d_pml, G_d_np, G_d_att);
             } else {
-                Cu::launch_s(G_k_attn_pf, (T + 63) / 64, N_HEAD, 128, FA_SMEM, G_d_qg, L.k_cache, L.v_cache, L.k_scale, L.v_scale, G_d_att, G_slots[G_pf_slot].n_past, T);
+                Cu::launch_s(G_k_attn_pf, (T + 63) / 64, N_HEAD, 128, G_fa_smem, G_d_qg, L.k_cache, L.v_cache, L.k_scale, L.v_scale, G_d_att, G_slots[G_pf_slot].n_past, T);
             }
             matmul(L.wo, G_d_att, T, G_d_out);
         }
@@ -738,7 +739,10 @@ int qwen_init(const char* path, int device, int max_ctx) { // max_ctx: 每个槽
     G_k_dn_post = Cu::func("k_dn_post");
     G_k_qk_rope = Cu::func("k_qk_rope");
     G_k_attn_pf = Cu::func("k_attn_pf");
-    Cu::ck(cuKernelSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, FA_SMEM, (CUkernel)G_k_attn_pf, Cu::G_dev), "cuKernelSetAttribute");
+    int cc = 0;
+    Cu::ck(cuDeviceGetAttribute(&cc, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, Cu::G_dev), "cuDeviceGetAttribute");
+    if (cc < 8) G_fa_smem = FA_SMEM_S; // 与 kernels.cu 的 __CUDA_ARCH__ < 800 分支对应
+    Cu::ck(cuKernelSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, G_fa_smem, (CUkernel)G_k_attn_pf, Cu::G_dev), "cuKernelSetAttribute");
     G_k_attn_dec = Cu::func("k_attn_dec");
     G_k_attn_merge = Cu::func("k_attn_merge");
     G_k_dn_prep_b = Cu::func("k_dn_prep_b");
