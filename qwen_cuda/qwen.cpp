@@ -1177,6 +1177,7 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
         S.n_out.store(0);
         S.done.store(0);
         S.cancel.store(0);
+        if (UserAction::closed(sq)) S.cancel.store(1); // 用户交互的请求在绑定之后、这里之前已取消
         bool part = G_n_dec.load() > 0;
         prefill(sq, tokens, n, embd, embd_mask, pos3, true);
         if (P && P->n_pts >= 0) { // 输出缓存点的段从最后一个缓存点开始 (含 prompt 末尾)
@@ -1246,7 +1247,25 @@ int64_t qwen_wasm_out(int sq, int idx, uint8_t* dst) { // 自定义采样的输�
     return WasmSampler::out_get(sq, (uint32_t)idx, dst);
 }
 
-void qwen_cancel(int sq) { G_slots[sq].cancel.store(1); } // 引擎模式: 让 decode 循环结束槽 sq, 之后仍要用 qwen_next 读到 0 才能复用该槽
+void qwen_ua_close(int sq) { // 用户交互的请求取消 (websocket / openai 连接关闭; 只对已绑定的通道): 阻塞中的 get_user_action / 睡眠抛异常, 正在执行的 wasm 被打断, 槽结束
+    if (!UserAction::close(sq)) return;
+    G_slots[sq].cancel.store(1);
+    WasmSampler::interrupt(sq);
+}
+
+void qwen_cancel(int sq) { // 引擎模式: 让 decode 循环结束槽 sq, 之后仍要用 qwen_next 读到 0 才能复用该槽
+    G_slots[sq].cancel.store(1);
+    qwen_ua_close(sq); // 用户交互模式下可能阻塞在 get_user_action, 一起唤醒, 否则 decode 循环一直等
+}
+
+// 用户交互通道 (实现见 wasm_sampler.h 的 UserAction), 给 python 的 user_action.py 用
+void qwen_ua_bind(int sq, uint32_t f) { UserAction::bind(sq, f); } // qwen_prefill 之前
+void qwen_ua_unbind(int sq) { UserAction::unbind(sq); } // 请求结束 (qwen_next 读到 0) 之后
+void qwen_ua_conn(int sq) { UserAction::G_chan[sq].flags.fetch_or(UserAction::F_CONN); }
+uint32_t qwen_ua_wait(int sq, uint32_t last) { return UserAction::wait(sq, last); }
+uint32_t qwen_ua_req(int sq, uint64_t* o) { return UserAction::req(sq, o); }
+int qwen_ua_cas(int sq, uint32_t a, uint32_t b) { return UserAction::cas(sq, a, b); }
+void qwen_ua_done(int sq, int64_t ret, uint64_t size) { UserAction::done(sq, ret, size); }
 
 void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线程调用, 不返回; 每步把所有 decode 中的槽各 1 个 token 一起算 (进度对齐)
     auto finish = [](Slot& S, int why) {

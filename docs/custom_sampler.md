@@ -265,6 +265,59 @@ for o in r["sampler_outputs"]:
 | 非 thinking 模式返回思考结束 token | "sample 返回了思考结束 token 248069, 但本次不是 thinking 模式" |
 | 思考中直接返回 im_end | "sample 在思考还没结束时返回了 im_end 248046 (要先返回思考结束 token 248069)" |
 
+### 6. 用户交互 (sample_options.enable_user_action)
+
+让 `sample` 把信息发给客户端、等客户端回复后再继续, 比如每一步能自己判断就自己选, 判断不了就把候选交给用户选。OpenAI 接口本身完全不变 (请求、响应、流式格式都一样), 外部看来只是一个 sample 很慢的采样器。
+
+**开启**: 在带 `sampler_cpp` 的请求里加 `"sample_options": {"enable_user_action": true}` (必须是 bool, 没有 `sampler_cpp` 时 400)。只有开启时 prelude 才声明下面三个函数, 否则用到它们编译失败; 也只有开启时 `sample` 没有任何超时 (原来的指令数上限取消; `sampler_init` 的限制不变)。
+
+```cpp
+int get_user_action(void* data, uint64_t data_len, void* result, uint64_t result_buf_size, uint64_t& result_size);
+uint64_t qs_time_us();         // 单调时钟 (微秒), 任何时候可用
+void qs_sleep_us(uint64_t us); // 睡眠, 只能在 sample 里调用
+```
+
+- `get_user_action`: 把 `data` 发给客户端, 阻塞到从接收队列取到客户端的一条消息, 写进 `result`。只能在 `sample` 里调用 (在 `sampler_init` 里调用请求报错), 一轮里调用次数不限, 每次调用都先发出一条请求
+  - 返回 `0`: 成功, `result_size` = 消息字节数
+  - 返回 `-1`: 消息比 `result_buf_size` 大, **这条消息被丢弃** (已从队列拿掉), `result_size` = 它的字节数; 本次的 `data` 已经发出
+  - 返回 `-2`: 客户端还没连上 websocket, 什么都没发 (轮询到连上后第一次调用才发出一条)
+- 客户端的消息按到达顺序进接收队列, 不按 id 匹配: 默认是一问一答, 但客户端可以提前发 (包括连上之后、wasm 还没调用 `get_user_action` 时), 之后的调用直接按顺序拿到; 服务端的请求消息照常发出, 发出后立刻从队列取, 有就立即返回
+- 没有超时。任何一个连接断开 (客户端主动关闭、连接出错、服务端发送时出错) 或客户端消息不合法, 都是**整个请求取消**, 服务端立即关闭另一个连接 (openai 连接直接断开, 不再发 error 事件 / 正文; websocket 发关闭帧 1001, 原因是取消原因); 没有收到断开 / 出错通知的连接一律视为正常 (不加 keepalive 等额外检测)。正在阻塞的 `get_user_action` / `qs_sleep_us` 不再返回, 正在执行的 wasm (包括纯计算的死循环) 也被直接终止
+- **`-2` 必须自己处理**: 请求刚开始时客户端可能真的还没连上 (prompt 短、算得快时很常见), 需要自己轮询, 用 `qs_time_us` / `qs_sleep_us` 控制等待, 等太久就返回一个不存在的 token 让请求报错:
+
+```cpp
+int ask(const void* d, uint64_t n, void* r, uint64_t cap, uint64_t& sz) { // 最多等客户端连上 30 秒
+    uint64_t t0 = qs_time_us();
+    while (true) {
+        int rc = get_user_action((void*)d, n, r, cap, sz);
+        if (rc != -2 || qs_time_us() - t0 > 30000000) return rc;
+        qs_sleep_us(10000);
+    }
+}
+// sample 里: if (ask(...) != 0) return -12345; // 不合法的 token, 请求报错结束
+```
+
+**websocket**:
+
+- 响应头 `sampler-ws-url: ws://<请求的 Host>/sampler_ws/<32 位十六进制随机 id>`, 一开始就返回 (流式和非流式都是, 排队期间就已经有)
+- 只能连接一次: 第二次连接、请求结束之后、不存在的 id 都是 404; 没有认证, id 对就行
+- 都是文本帧 (JSON, 二进制数据用 base64): 服务端发 `{"type": "request_user_action", "data_base64": "..."}`, 客户端发 `{"type": "user_response", "data_base64": "..."}`; 其它内容视为不合法 (请求取消)
+- 请求正常结束时服务端关闭 websocket (1000), 请求取消时 1001
+- 通过 `router.py` 时, 响应头里的地址被改成 router 自己的地址, websocket 由 router 原样转发给对应后端 (同样只能连接一次)
+
+**注意**:
+
+- 非流式请求的响应头也是一开始就发出 (状态码 200, 没有 Content-Length, 连接关闭表示正文结束), 所以之后的出错 (wasm 出错、返回值不合法等) 只能是 **200 + `{"error": {...}}` 正文**, 不是 400 (取消则是直接断开连接); 发响应头之前的错误 (参数、编译失败) 仍是 400
+- 阻塞期间引擎停在这一步, 与普通 sample 走完全相同的路径: 该槽的 decode 停住, 其它槽的 decode 和后面请求的 prefill 也一起等, 回复后照常继续
+
+```python
+# 客户端示意 (websocket 用任意库, 这里假设 ws 有 send / recv 文本): 每收到一个请求就回一条消息
+resp = requests.post(base + "/chat/completions", json={..., "sampler_cpp": src, "sample_options": {"enable_user_action": True}, "stream": True}, stream=True)
+ws = websocket.create_connection(resp.headers["sampler-ws-url"])
+# 另一个线程: for m in ws: req = base64.b64decode(json.loads(m)["data_base64"]); ws.send(json.dumps({"type": "user_response", "data_base64": base64.b64encode(answer(req)).decode()}))
+for line in resp.iter_lines(): ...  # 与普通流式请求相同
+```
+
 ## 二、内部实现
 
 涉及的文件: `server.py` (请求字段)、[wasm_sampler.py](../wasm_sampler.py) (编译和缓存)、[wasm_sampler/prelude.h](../wasm_sampler/prelude.h) (强制包含的头文件)、[qwen_cuda/wasm_sampler.h](../qwen_cuda/wasm_sampler.h) (运行时)、`qwen_cuda/qwen.cpp` (接入采样和 decode 循环)、[tests/test_wasm_sampler.py](../tests/test_wasm_sampler.py)。
@@ -327,3 +380,17 @@ for o in r["sampler_outputs"]:
 ### 6. 测试
 
 `tests/test_wasm_sampler.py --base ... --hf-dir <tokenizer.json 所在目录>` (经 router 时加 `--model qwen3.8-27b-cuda`), 覆盖: 编译错误和各种签名错误的提示、include 宿主机文件 (chroot 里不存在)、调用 WASI 函数、源码 / sampler_data 超过 1MB、`sample` / `sampler_init` / 全局构造的死循环、越界、各种不合法返回值、第 6 次 sample 时 trap (非流式和流式)、按给定 token 序列输出 (开 / 关 thinking, 逐字节相同)、f32 贪心与内置 temperature=0 输出相同、top_k 示例同一种子输出相同、与内置采样混合并发、两个慢采样器并行; 输出通道的测试在 `tests/test_wasm_output.py` (全词表概率+调试信息、流式/非流式一致、空输出、额度累积、init 超额、超 4MB 缓冲); `--long` 另测一直不返回 im_end 时生成到上下文用完。
+
+### 7. 用户交互的实现
+
+涉及 [user_action.py](../user_action.py) (会话 / websocket / 服务线程, 两个仓库同一份)、`server.py`、[wasm_sampler.py](../wasm_sampler.py)、prelude、[qwen_cuda/wasm_sampler.h](../qwen_cuda/wasm_sampler.h) 的 `UserAction` 与 native 函数、`qwen_cuda/qwen.cpp` 的 `qwen_ua_*`、`router.py`、[tests/test_user_action.py](../tests/test_user_action.py)。
+
+- **编译**: `compile(src, user_action)` 开启时在 prelude 前加 `#define QS_USER_ACTION 1` (缓存 key 含 prelude, 两种模式各自缓存), 编译后完整解析导入表, 只放行 `env.get_user_action / env.qs_time_us / env.qs_sleep_us`; 运行时加载再按同样的白名单检查一次 (加载时通道已绑定才算用户交互模式)
+- **native 函数**: WAMR 初始化时 `wasm_runtime_register_natives("env", ...)` 注册, 只有用户交互模式的模块能导入; 实例的 custom data 是槽号; 地址自己检查范围, 出错 `wasm_runtime_set_exception` 终止 wasm
+- **通道** (每槽一个, 只有原子变量 + futex, futex 直接 syscall: python 的 glibc 线程会调用这些函数, 不能碰 musl 的锁 / errno / malloc): `get_user_action` 写好 native 地址后置状态 1 并唤醒 python 的服务线程; 服务线程 1→2 (读走 data) →3 (发给客户端) → 等接收队列 →2 (写进 result 或判断 -1) →4 完成; native 等到 4 返回。取消时 native 把 1 / 3 改成 5 (放弃) 后抛异常, 2 时等 python 做完 (python 只在 2 时读写线性内存, 阻塞期间 wasm 不运行, 线性内存不会变)
+- **绑定**: python 在生成开始前 `bind` (已取消也照常绑定并带上取消标志, 加载 wasm 时直接失败, 不做 prefill) (拿到槽之后、`qwen_prefill` 之前, 槽释放之前解绑), 生成完全结束后 `unbind`; 未绑定或已取消时 native 一律抛异常, 不会卡住
+- **取消** (`qwen_ua_close`): 置取消标志并唤醒全部等待方, 置该槽的 `cancel` 结束 decode; 正在执行的 wasm 由一个专门的 musl 线程 (killer) `wasm_runtime_terminate` 打断 (python 线程不能调用 WAMR), 为此 WAMR 打开了 thread-mgr; worker 与 killer 之间用自旋锁保护 `in_call`, worker 置 `in_call` 之后再检查取消标志, 两边不会互相错过; `qwen_cancel` 在通道已绑定时也走这里 (否则排空队列时会一直等阻塞的 native)
+- **超时**: 用户交互模式的 `sample` 调用时指令数上限设为 -1 (不限); 开 thread-mgr 后 20 亿条指令的死循环测试耗时与之前相同 (2.3s, 之前 2.4~3.2s)
+- **openai 连接**: 阻塞期间不写数据, 靠写失败发现不了断开, 所以每个会话一个线程 `poll(POLLRDHUP)` 监视请求的 socket (POLLHUP / POLLERR 也算), 对端关闭即取消; 写失败也取消; 不加 keepalive 等额外检测, 只认正式的断开 / 出错通知
+- **取消即关闭两个连接**: `cancel` 发 websocket 关闭帧并 shutdown, 同时 shutdown openai 连接 (请求线程之后的写入失败, 按断开处理), 不等生成收尾 (qwen 的 prefill 中途不能打断, 不能等它)
+- **router**: 改写 `sampler-ws-url` 头并记下 id → 后端端口 (连接时取走, 只能一次; 请求结束删除), `GET /sampler_ws/<id>` 原样把握手和后续字节双向转发给后端; 用户交互请求另有线程监视客户端连接, 关闭时 shutdown 上游连接, 后端据此取消

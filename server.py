@@ -15,6 +15,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
 import qwen
 import qwen_tok
 import wasm_sampler
+import user_action
 
 IMAGE_TOKEN = 248056
 THINK_END = 248069
@@ -568,6 +569,14 @@ def build_prompt(body): # 锁外执行: 解析消息、下载图片、拼 token 
     cache = qwen.cache_plan(ids, list(zip(hashes, out["image_grid_thw"].tolist() if images else []))) if G_cache_dir is not None else None
     so = body.get("stream_options")
     wasm, wasm_data = None, None
+    sopt = body.get("sample_options") # 自定义采样的选项; enable_user_action: 允许 sample 里调用 get_user_action (经 websocket 让客户端参与, 见 user_action.py)
+    if sopt is not None and not isinstance(sopt, dict):
+        raise BadRequest("sample_options 必须是对象")
+    ua = (sopt or {}).get("enable_user_action", False)
+    if not isinstance(ua, bool):
+        raise BadRequest("sample_options.enable_user_action 必须是 true / false")
+    if ua and body.get("sampler_cpp") is None:
+        raise BadRequest("sample_options.enable_user_action 只能和 sampler_cpp 一起用")
     if body.get("sampler_cpp") is not None: # 自定义采样: C++ 源码 (接口见 wasm_sampler/prelude.h), 服务端编译成 wasm (有缓存), 代替内置采样; sampler_data: 交给 sampler_init 的二进制 (base64)
         if G_args.type != "cuda":
             raise BadRequest("自定义采样 (sampler_cpp) 只有 cuda 后端支持")
@@ -583,7 +592,7 @@ def build_prompt(body): # 锁外执行: 解析消息、下载图片、拼 token 
                 raise BadRequest(f"sampler_data 解码后 {len(wasm_data)} 字节, 超过上限 {wasm_sampler.MAX_DATA}")
         t0 = time.time()
         try:
-            wasm = wasm_sampler.compile(body["sampler_cpp"])
+            wasm = wasm_sampler.compile(body["sampler_cpp"], ua)
         except wasm_sampler.CompileError as e:
             raise BadRequest(f"自定义采样编译失败: {e}")
         log(f"ℹ️ 自定义采样模块 {len(wasm)} 字节, 编译 (或读缓存) {time.time() - t0:.2f}s, sampler_data {len(wasm_data) if wasm_data else 0} 字节")
@@ -592,7 +601,7 @@ def build_prompt(body): # 锁外执行: 解析消息、下载图片、拼 token 
     return {"ids": ids, "out": out, "hashes": hashes, "thinking": enable_thinking, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
             "tools": tools is not None, "tool_props": tool_props(tools),
             "sampling": sp, "seed": seed, "n_images": len(images), "cache": cache, "cache_stats": (0, 0, 0, 0),
-            "include_usage": bool(isinstance(so, dict) and so.get("include_usage")), "wasm": wasm, "wasm_data": wasm_data}
+            "include_usage": bool(isinstance(so, dict) and so.get("include_usage")), "wasm": wasm, "wasm_data": wasm_data, "user_action": ua}
 
 
 def make_usage(p, n_out): # OpenAI 格式的 usage; 有的字段用 OpenAI 的名字 (cached_tokens), 其余是前缀缓存的统计, 所有字段始终存在
@@ -653,8 +662,11 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
     buf = (ctypes.c_int * 256)()
     wbuf = ctypes.create_string_buffer(4 << 20) if p["wasm"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
     started, done = False, False
+    ua = p.get("ua")
     try:
         t0 = time.time()
+        if ua is not None: # 用户交互: 生成期间绑定该槽的通道 (槽释放之前解绑)
+            ua.bind(slot)
         qwen.engine_prefill(slot, ticket, args)
         started = True
         if p["wasm"]:
@@ -671,6 +683,8 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
         done = True
         p["cache_stats"] = qwen.engine_cache_stats(slot) # 此时缓存已全部写完, 槽还没释放
         log(f"ℹ️ {p['rid']} 槽 {slot}: 生成 {n} tokens, decode {time.time() - t1:.2f}s, {max(n - 1, 0) / max(time.time() - t1, 1e-9):.2f} tok/s, 缓存 (命中 / 写入 KV / 输入 state / 输出 state) {p['cache_stats']}")
+        if ua is not None and ua.reason: # websocket / openai 连接关闭导致的取消
+            raise BadRequest(f"{ua.reason} (已生成 {n} 个 token)")
         err = qwen.engine_error(slot)
         if err is not None:
             raise BadRequest(f"自定义采样出错 (已生成 {n} 个 token): {err}")
@@ -679,6 +693,8 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
             qwen.engine_cancel(slot)
             while qwen.engine_next(slot, buf): # 读到结束, 之后槽才能复用
                 pass
+        if ua is not None:
+            ua.unbind()
         G_pool.release(slot)
 
 
@@ -738,15 +754,18 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
 
 
 class Handler(BaseHTTPRequestHandler):
+    hdr_sent = False # 非流式的用户交互请求一开始就回了响应头 (要带 sampler-ws-url), 之后 send_json 只写正文
+
     def log_message(self, fmt, *args):
         pass
 
     def send_json(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
+        if not self.hdr_sent: # 已经回过响应头时 (状态码已是 200) 只写正文
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
         self.wfile.write(data)
 
     def send_error_json(self, code, msg):
@@ -758,6 +777,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.rstrip("/") == "/health":
             self.send_json(200, {"status": "ok"})
+            return
+        if self.path.startswith("/sampler_ws/") and user_action.ws_handle(self, self.path[len("/sampler_ws/"):]): # 用户交互的 websocket, 连接期间一直在这里
             return
         self.send_error_json(404, f"未知路径 {self.path}")
 
@@ -784,11 +805,20 @@ class Handler(BaseHTTPRequestHandler):
             ahead = G_waiting - 1
         if ahead > 0 and G_args.type != "cuda": # cuda 的排队在 SlotPool 里打印
             log(f"⏳ {rid[-8:]} 排队等待, 前面 {ahead} 个请求")
-        if stream: # 先回响应头, 客户端排队期间也不会超时报错
+        ua = None
+        if p["user_action"]: # 用户交互: 响应头一开始就带 websocket 地址 (非流式也提前回头, 之后出错也只能是 200 + error 正文)
+            ua = p["ua"] = user_action.Session(self.headers.get("Host") or "%s:%d" % self.connection.getsockname()[:2])
+        if stream or ua: # 先回响应头, 客户端排队期间也不会超时报错
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json; charset=utf-8")
+            if stream:
+                self.send_header("Cache-Control", "no-cache")
+            if ua:
+                self.send_header("sampler-ws-url", ua.url)
             self.end_headers()
+            self.hdr_sent = not stream
+            if ua:
+                ua.watch(self.connection)
         try:
             with G_lock if G_args.type != "cuda" else contextlib.nullcontext():
                 log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, 图片 {p['n_images']}, thinking={p['thinking']}{', 续写 ' + p['cont'] if p['cont'] else ''}{f', tools {len(p['tool_props'])}' if p['tools'] else ''}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
@@ -797,17 +827,23 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.handle_normal(p, rid)
         except BadRequest as e:
-            if stream:
+            if ua and ua.reason: # 用户交互已取消: 两个连接都已被关闭, 不再写回
+                log(f"⚠️ {rid[-8:]} {e}")
+            elif stream:
                 self.write_sse({"error": {"message": str(e), "type": "invalid_request_error"}})
             else:
                 self.send_error_json(400, str(e))
         except (BrokenPipeError, ConnectionResetError):
             log(f"⚠️ {rid[-8:]} 客户端断开, 停止生成")
+            if ua: # 用户交互: openai 连接发送失败也是取消, 关闭 websocket
+                ua.cancel("openai 连接发送失败, 请求取消")
         except Exception as e:
             log(f"❌ {rid[-8:]} 推理失败: {e!r}")
-            if not stream:
+            if not stream and not (ua and ua.reason): # 用户交互已取消时连接已被关闭, 不再写回
                 self.send_error_json(500, f"推理失败: {e}")
         finally:
+            if ua:
+                ua.end()
             with G_queue_lock:
                 G_waiting -= 1
 
@@ -927,6 +963,7 @@ def main():
     if G_args.type == "cuda":
         G_pool = SlotPool(qwen.nseq())
         qwen.engine_start()
+        user_action.setup(qwen.G_lib, "qwen")
     G_imgproc = AutoImageProcessor.from_pretrained(G_args.hf_dir)
     qwen_tok.load(os.path.join(G_args.hf_dir, "tokenizer.json"))
     log("✅ 图片预处理 / tokenizer (qwen_tok) 加载完成")

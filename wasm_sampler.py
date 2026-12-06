@@ -18,6 +18,8 @@ TIMEOUT = 60 # 编译超时 (秒), 同时是 CPU 时间上限
 MAX_SRC = 1 << 20 # 源码最多 1MB (utf-8 字节)
 MAX_DATA = 1 << 20 # sampler_data 最多 1MB (解码后的二进制)
 MAX_ERR = 8000 # 返回给客户端的编译输出最多字符数
+UA_DEFINE = b"#define QS_USER_ACTION 1\n" # 用户交互模式: prelude 里才有 get_user_action 等的声明
+UA_IMPORTS = {("env", "get_user_action"), ("env", "qs_time_us"), ("env", "qs_sleep_us")} # 用户交互模式唯一允许的导入 (服务端注册的 native 函数)
 
 G_image = None # chroot 镜像 tar, None 表示未配置
 G_dir = None # 缓存目录: <sha256>.wasm
@@ -75,7 +77,7 @@ def init(image, d, tmp): # 只记录路径, 不检查 (用到时再检查, 不�
                 shutil.rmtree(os.path.join(G_tmp, f), ignore_errors=True)
 
 
-def wasm_imports(data): # 返回 [(模块名, 字段名)], 只解析 import 段的名字
+def wasm_imports(data): # 返回全部导入 [(模块名, 字段名)], 非函数导入的字段名后面带 (kind N)
     def leb(i):
         r, s = 0, 0
         while True:
@@ -96,13 +98,31 @@ def wasm_imports(data): # 返回 [(模块名, 字段名)], 只解析 import 段�
             i += size
             continue
         cnt, j = leb(i)
-        mod, j = name(j)
-        field, j = name(j)
-        return [(mod, field)] + [("?", "?")] * (cnt - 1) # 只要知道有没有导入和第一个是什么
+        out = []
+        for _ in range(cnt):
+            mod, j = name(j)
+            field, j = name(j)
+            kind = data[j]
+            j += 1
+            if kind == 0: # 函数: 类型下标
+                _, j = leb(j)
+            elif kind in (1, 2): # 表 (先跳过元素类型) / 内存: limits (flag, min, 有最大值时 max)
+                j += kind == 1
+                flag, j = leb(j)
+                _, j = leb(j)
+                if flag & 1:
+                    _, j = leb(j)
+            elif kind == 3: # 全局: 值类型 + 可变性
+                j += 2
+            else: # tag 等: 后面的解析不了, 到此为止 (已经确定有不允许的导入)
+                out.append((mod, field + f" (kind {kind})"))
+                break
+            out.append((mod, field if kind == 0 else field + f" (kind {kind})"))
+        return out
     return []
 
 
-def compile(src): # 返回 wasm bytes
+def compile(src, user_action=False): # 返回 wasm bytes; user_action: 请求开了 sample_options.enable_user_action (prelude 前加 UA_DEFINE, 放行 UA_IMPORTS)
     if not isinstance(src, str):
         raise CompileError("sampler_cpp 必须是字符串")
     code = src.encode("utf-8")
@@ -110,7 +130,7 @@ def compile(src): # 返回 wasm bytes
         raise CompileError(f"源码 {len(code)} 字节, 超过上限 {MAX_SRC}")
     if G_dir is None:
         raise CompileError("服务端没有配置 --cache-dir, 自定义采样的编译缓存放在 <cache-dir>/wasm")
-    prelude = open(PRELUDE, "rb").read()
+    prelude = (UA_DEFINE if user_action else b"") + open(PRELUDE, "rb").read() # 缓存 key 含 prelude, 两种模式各自缓存
     path = os.path.join(G_dir, hashlib.sha256(prelude + b"\0" + code).hexdigest() + ".wasm")
     if os.path.isfile(path):
         return open(path, "rb").read()
@@ -142,7 +162,7 @@ def compile(src): # 返回 wasm bytes
             hints = "".join(h + "\n" for k, h in SIGS if k in out)
             raise CompileError(f"编译失败 (返回 {p.returncode}):\n{hints}{out[:MAX_ERR]}")
         data = open(os.path.join(tmp, "work", "out.wasm"), "rb").read()
-        imp = wasm_imports(data)
+        imp = [x for x in wasm_imports(data) if not (user_action and x in UA_IMPORTS)]
         if imp:
             raise CompileError(f"编译结果有 {len(imp)} 个导入 (第一个 {imp[0][0]}.{imp[0][1]}): 不能调用需要 WASI 的函数 (printf、time 等)")
         with open(path + "." + uuid.uuid4().hex, "wb") as f: # 先写临时名再改名, 并发编译同一份源码也不会读到半个文件

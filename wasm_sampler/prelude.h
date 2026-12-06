@@ -82,6 +82,16 @@ const int QS_OUT_CAP = 4 << 20; // 自定义输出缓冲 4MB (额度之外的硬
 void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
 int sample(void* data, void* out, int& out_len);
 
+#ifdef QS_USER_ACTION // 只有请求的 sample_options.enable_user_action 为 true 时服务端才定义它 (否则用到下面的函数编译失败); 此时 sample 没有指令数上限
+// 用户交互: 把 data 发给客户端 (websocket 消息 request_user_action), 阻塞到从接收队列取到客户端的一条消息 (user_response), 写进 result; 只能在 sample 里调用 (sampler_init 里调用请求报错)
+// 返回 0: 成功, result_size = 消息字节数; -1: 消息比 result_buf_size 大, 这条消息被丢弃 (已从队列拿掉), result_size = 它的字节数 (本次的 data 已经发出); -2: 客户端还没连上 websocket, 什么都没发
+// 客户端的消息按到达顺序排队, 可以提前发, 不按 id 匹配; 没有超时; 任何一个连接断开 (客户端关闭、连接出错、发送出错) 则整个请求取消, 服务端关闭另一个连接 (正在阻塞的调用不再返回, wasm 直接终止)
+// 阻塞期间该槽的 decode 停住, 其它槽和后面的 prefill 也一起等
+__attribute__((import_module("env"), import_name("get_user_action"))) int get_user_action(void* data, uint64_t data_len, void* result, uint64_t result_buf_size, uint64_t& result_size);
+__attribute__((import_module("env"), import_name("qs_time_us"))) uint64_t qs_time_us(); // 单调时钟 (微秒), 任何时候可用
+__attribute__((import_module("env"), import_name("qs_sleep_us"))) void qs_sleep_us(uint64_t us); // 睡眠, 只能在 sample 里调用; 请求取消时 wasm 直接终止
+#endif
+
 float qs_logits[QS_VOCAB];
 uint8_t qs_output[QS_OUT_CAP];
 int qs_output_len;

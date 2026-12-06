@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #ifdef QWEN_WAMR
 #include <immintrin.h>
 #include <pthread.h>
@@ -17,6 +18,92 @@
 #endif
 
 namespace {
+
+// 用户交互 (请求的 sample_options.enable_user_action): sample 里的 get_user_action 经 python (websocket) 转给客户端; 每个槽一个通道, 只用原子变量 + 直接 syscall 的 futex
+// (python 的 glibc 线程会调用这里的函数, 不能碰 musl 的锁 / errno / malloc); native (该槽的 worker) 填好请求后阻塞, python 的服务线程直接读写 wasm 线性内存
+// (native 给出的地址, 阻塞期间 wasm 不运行, 线性内存不会变) 后标记完成
+// st: 0 空闲 -> 1 已提交 -> 2 python 读写中 -> 3 请求已发给客户端、等客户端消息 -> 2 -> 4 完成 -> 0; 取消时 native 把 1 / 3 改成 5 (放弃) 后抛异常, 2 时等 python 做完
+// 绑定 (python 在 prefill 之前) 到解绑 (槽复用之前) 之间通道属于该请求; 已取消或未绑定时 native 一律抛异常终止 wasm, 不会卡住 worker
+namespace UserAction {
+
+const int MAXS = 8; // 与 WasmSampler::MAXS 相同
+const uint32_t F_BOUND = 1, F_CONN = 2, F_CLOSED = 4; // flags: 已绑定 (本槽当前请求开了用户交互) / websocket 已连上 / 请求已取消
+const uint32_t S_IDLE = 0, S_POSTED = 1, S_BUSY = 2, S_WAIT = 3, S_DONE = 4, S_ABANDON = 5;
+
+struct Chan {
+    std::atomic<uint32_t> flags{0}, st{0};
+    std::atomic<uint32_t> ev{0}; // 提交请求 / 取消 / 解绑时 +1, python 服务线程在上面等
+    std::atomic<uint32_t> wk{0}; // 完成 / 取消 / 解绑时 +1, native (get_user_action / 睡眠) 在上面等
+    std::atomic<uint32_t> stage{0}; // 0 初始化阶段, 1 输出阶段 (第一次 sample 起)
+    uint64_t req[4] = {}; // native 地址: data, data_len, result, result_buf_size
+    int64_t ret = 0;
+    uint64_t res_size = 0;
+};
+Chan G_chan[MAXS];
+
+inline long fx(std::atomic<uint32_t>& a, int op, uint32_t v, const timespec* ts = nullptr) { // futex, 直接 syscall (op: 128 WAIT_PRIVATE / 129 WAKE_PRIVATE)
+    long r;
+    register long r10 __asm__("r10") = (long)ts;
+    __asm__ volatile("syscall" : "=a"(r) : "0"(202L), "D"(&a), "S"((long)op), "d"((long)v), "r"(r10) : "rcx", "r11", "memory");
+    return r;
+}
+void bump(std::atomic<uint32_t>& a) {
+    a.fetch_add(1);
+    fx(a, 129, 0x7fffffff);
+}
+bool dead(Chan& C) { // 未绑定或已取消: native 必须终止 wasm
+    uint32_t f = C.flags.load();
+    return !(f & F_BOUND) || (f & F_CLOSED);
+}
+void bind(int s, uint32_t f) { // f 只看 F_CONN / F_CLOSED (绑定前 websocket 已连上 / 请求已取消: 加载时直接失败, 不做 prefill)
+    Chan& C = G_chan[s];
+    C.st.store(S_IDLE);
+    C.stage.store(0);
+    C.flags.store(F_BOUND | (f & (F_CONN | F_CLOSED)));
+    bump(C.ev);
+}
+void unbind(int s) {
+    Chan& C = G_chan[s];
+    C.flags.store(0);
+    bump(C.ev);
+    bump(C.wk);
+}
+bool close(int s) { // 取消 (只对已绑定的): 唤醒所有等待方; 返回是否已绑定
+    Chan& C = G_chan[s];
+    uint32_t f = C.flags.load();
+    do {
+        if (!(f & F_BOUND)) return false;
+    } while (!C.flags.compare_exchange_weak(f, f | F_CLOSED));
+    bump(C.ev);
+    bump(C.wk);
+    return true;
+}
+bool closed(int s) { return (G_chan[s].flags.load() & (F_BOUND | F_CLOSED)) == (F_BOUND | F_CLOSED); }
+uint32_t wait(int s, uint32_t last) { // python: 等 ev 不再是 last, 返回新值
+    Chan& C = G_chan[s];
+    uint32_t e;
+    while ((e = C.ev.load()) == last) fx(C.ev, 128, e);
+    return e;
+}
+uint32_t req(int s, uint64_t* o) { // python: 当前状态 + 请求的 4 个值 (状态先读, native 是先写请求再置 1)
+    Chan& C = G_chan[s];
+    uint32_t st = C.st.load();
+    memcpy(o, C.req, sizeof(C.req));
+    return st;
+}
+int cas(int s, uint32_t a, uint32_t b) { // 成功后唤醒 native: 它在 2 (python 读写中) 时取消了, 要等离开 2 才能放弃
+    if (!G_chan[s].st.compare_exchange_strong(a, b)) return 0;
+    bump(G_chan[s].wk);
+    return 1;
+}
+void done(int s, int64_t ret, uint64_t size) {
+    Chan& C = G_chan[s];
+    C.ret = ret, C.res_size = size;
+    C.st.store(S_DONE);
+    bump(C.wk);
+}
+
+} // namespace UserAction
 
 namespace WasmSampler {
 
@@ -53,6 +140,8 @@ struct Job {
     uint32_t offs_cap = 0;
     std::atomic<uint32_t> n_calls{0}; // 已完成且输出已入 store 的调用数 (release 发布)
     uint64_t quota = 0; // 剩余输出额度 (只有 worker 访问)
+    bool ua = false; // 当前实例是用户交互模式 (加载时通道已绑定): 允许 UA 导入, sample 没有指令数上限
+    std::atomic<uint32_t> kill{0}, in_call{0}, ilk{0}; // 取消请求 (killer 线程处理) / 正在执行用户交互模式的 sample / 保护 in_call 与 inst 的自旋锁 (worker 与 killer 之间)
     // 以下只有 worker 访问
     uint8_t* buf = nullptr;
     size_t buf_cap = 0;
@@ -84,6 +173,75 @@ inline void* mmap_anon(size_t n) {
     return r < 0 && r > -4096 ? nullptr : (void*)r;
 }
 
+// 用户交互的 native 函数 (导入模块 env, 只有用户交互模式的模块能导入; 在该槽的 worker 里执行): 地址都是线性内存偏移, 自己检查范围; 出错用 wasm_runtime_set_exception 终止 wasm
+const char* UA_CANCELLED = "请求已取消 (websocket 或 openai 连接已关闭)";
+
+int32_t n_get_user_action(wasm_exec_env_t env, uint32_t a_data, uint64_t n_data, uint32_t a_res, uint64_t cap, uint32_t a_size) {
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    UserAction::Chan& C = UserAction::G_chan[(intptr_t)wasm_runtime_get_custom_data(inst)];
+    if (!C.stage.load()) {
+        wasm_runtime_set_exception(inst, "get_user_action 不能在 sampler_init 里调用");
+        return -3;
+    }
+    if (!wasm_runtime_validate_app_addr(inst, a_data, n_data) || !wasm_runtime_validate_app_addr(inst, a_res, cap) || !wasm_runtime_validate_app_addr(inst, a_size, 8)) return -3; // 越界: validate 已设好异常
+    if (UserAction::dead(C)) {
+        wasm_runtime_set_exception(inst, UA_CANCELLED);
+        return -3;
+    }
+    if (!(C.flags.load() & UserAction::F_CONN)) return -2;
+    C.req[0] = (uint64_t)wasm_runtime_addr_app_to_native(inst, a_data), C.req[1] = n_data;
+    C.req[2] = (uint64_t)wasm_runtime_addr_app_to_native(inst, a_res), C.req[3] = cap;
+    C.st.store(UserAction::S_POSTED);
+    UserAction::bump(C.ev);
+    while (true) {
+        uint32_t w = C.wk.load(), s = C.st.load();
+        if (s == UserAction::S_DONE) break;
+        if (UserAction::dead(C) && s != UserAction::S_BUSY && C.st.compare_exchange_strong(s, UserAction::S_ABANDON)) { // python 读写线性内存时 (2) 不能放弃, 等它做完
+            wasm_runtime_set_exception(inst, UA_CANCELLED);
+            return -3;
+        }
+        UserAction::fx(C.wk, 128, w);
+    }
+    *(uint64_t*)wasm_runtime_addr_app_to_native(inst, a_size) = C.res_size;
+    int32_t r = (int32_t)C.ret;
+    C.st.store(UserAction::S_IDLE);
+    return r;
+}
+
+uint64_t n_time_us(wasm_exec_env_t) {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+void n_sleep_us(wasm_exec_env_t env, uint64_t us) {
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    UserAction::Chan& C = UserAction::G_chan[(intptr_t)wasm_runtime_get_custom_data(inst)];
+    if (!C.stage.load()) {
+        wasm_runtime_set_exception(inst, "qs_sleep_us 不能在 sampler_init 里调用");
+        return;
+    }
+    uint64_t ddl = n_time_us(env) + (us < (1ull << 50) ? us : (1ull << 50)); // 上限约 35 年, 防溢出
+    while (true) {
+        uint32_t w = C.wk.load();
+        if (UserAction::dead(C)) {
+            wasm_runtime_set_exception(inst, UA_CANCELLED);
+            return;
+        }
+        uint64_t now = n_time_us(env);
+        if (now >= ddl) return;
+        timespec ts = {(time_t)((ddl - now) / 1000000), (long)((ddl - now) % 1000000 * 1000)}; // 相对超时; 取消时 wk 变化提前醒
+        UserAction::fx(C.wk, 128, w, &ts);
+    }
+}
+
+NativeSymbol G_ua_syms[] = {
+    {"get_user_action", (void*)n_get_user_action, "(iIiIi)i", nullptr},
+    {"qs_time_us", (void*)n_time_us, "()I", nullptr},
+    {"qs_sleep_us", (void*)n_sleep_us, "(I)", nullptr},
+};
+std::atomic<uint32_t> G_kill_ev{0}; // interrupt 提交取消时 +1, killer 线程在上面等
+
 void unload(Job& J) {
     if (J.env) wasm_runtime_destroy_exec_env(J.env);
     if (J.inst) wasm_runtime_deinstantiate(J.inst);
@@ -91,8 +249,8 @@ void unload(Job& J) {
     J.env = nullptr, J.inst = nullptr, J.mod = nullptr, J.f_sample = nullptr;
 }
 
-bool call(Job& J, wasm_function_inst_t f, int n_args, wasm_val_t* args, wasm_val_t* res, const char* what) { // 结果最多 1 个 (res 为空表示没有返回值)
-    wasm_runtime_set_instruction_count_limit(J.env, INSN_LIMIT);
+bool call(Job& J, wasm_function_inst_t f, int n_args, wasm_val_t* args, wasm_val_t* res, const char* what, int limit = INSN_LIMIT) { // 结果最多 1 个 (res 为空表示没有返回值); limit -1 不限指令数
+    wasm_runtime_set_instruction_count_limit(J.env, limit);
     if (wasm_runtime_call_wasm_a(J.env, f, res ? 1 : 0, res, n_args, args)) return true;
     const char* e = wasm_runtime_get_exception(J.inst);
     snprintf(J.err, sizeof(J.err), "%s 执行出错: %s", what, e ? e : "未知错误");
@@ -180,15 +338,27 @@ bool load(Job& J) {
     memcpy(J.buf, J.wasm, J.n_wasm); // WAMR 要求模块存续期间 buffer 一直有效
     J.mod = wasm_runtime_load(J.buf, J.n_wasm, J.err, sizeof(J.err));
     if (!J.mod) return false;
+    int sq = (int)(&J - G_jobs);
+    J.ua = UserAction::G_chan[sq].flags.load() & UserAction::F_BOUND;
+    if (J.ua && UserAction::dead(UserAction::G_chan[sq])) { // 用户交互的请求已取消: 不再初始化, 也不做 prefill
+        snprintf(J.err, sizeof(J.err), "%s", UA_CANCELLED);
+        return false;
+    }
     int n_imp = wasm_runtime_get_import_count(J.mod);
-    if (n_imp) {
+    for (int k = 0; k < n_imp; k++) { // 用户交互模式只允许 G_ua_syms 里的函数, 否则不允许任何导入
         wasm_import_t imp;
-        wasm_runtime_get_import_type(J.mod, 0, &imp);
-        snprintf(J.err, sizeof(J.err), "模块有 %d 个导入 (第一个 %s.%s), 不允许调用任何外部函数", n_imp, imp.module_name, imp.name);
+        wasm_runtime_get_import_type(J.mod, k, &imp);
+        bool ok = J.ua && imp.kind == WASM_IMPORT_EXPORT_KIND_FUNC && !strcmp(imp.module_name, "env");
+        int j = 0;
+        while (ok && j < 3 && strcmp(imp.name, G_ua_syms[j].symbol)) j++;
+        if (ok && j < 3) continue;
+        if (J.ua) snprintf(J.err, sizeof(J.err), "模块有不允许的导入 %s.%s (用户交互模式只允许 get_user_action / qs_time_us / qs_sleep_us)", imp.module_name, imp.name);
+        else snprintf(J.err, sizeof(J.err), "模块有 %d 个导入 (第一个 %s.%s), 不允许调用任何外部函数", n_imp, imp.module_name, imp.name);
         return false;
     }
     J.inst = wasm_runtime_instantiate(J.mod, WASM_STACK, 0, J.err, sizeof(J.err));
     if (!J.inst) return false;
+    wasm_runtime_set_custom_data(J.inst, (void*)(intptr_t)sq); // native 函数据此找到通道
     J.env = wasm_runtime_create_exec_env(J.inst, WASM_STACK);
     if (!J.env) {
         snprintf(J.err, sizeof(J.err), "创建 exec env 失败");
@@ -243,7 +413,19 @@ bool sample(Job& J) {
     memcpy(wasm_runtime_addr_app_to_native(J.inst, J.a_logits), J.logits, (uint64_t)VOCAB * 4); // f32 原样给 wasm; 用户代码可能 memory.grow, 每次重新换算地址
     J.quota += QUOTA_TOK; // 本 token 的输出额度 (未用完的累积)
     wasm_val_t r[1];
-    if (!call(J, J.f_sample, 0, nullptr, r, "sample")) return false;
+    if (J.ua) { // 用户交互模式: 没有指令数上限, 取消时由 killer 线程 terminate 打断
+        UserAction::Chan& C = UserAction::G_chan[&J - G_jobs];
+        C.stage.store(1);
+        while (J.ilk.exchange(1)) {}
+        J.in_call.store(1);
+        J.ilk.store(0);
+        bool ok = !UserAction::dead(C) && call(J, J.f_sample, 0, nullptr, r, "sample", -1); // 置 in_call 之后再看是否已取消, 与 killer 不会互相错过
+        while (J.ilk.exchange(1)) {}
+        J.in_call.store(0);
+        J.ilk.store(0);
+        if (!ok && UserAction::dead(C)) snprintf(J.err, sizeof(J.err), "%s", UA_CANCELLED);
+        if (!ok) return false;
+    } else if (!call(J, J.f_sample, 0, nullptr, r, "sample")) return false;
     J.ret = r[0].of.i32;
     return collect_out(J, "sample", false);
 }
@@ -258,7 +440,7 @@ void* worker_main(void* arg) { // 槽 (intptr_t)arg 的 worker; 槽 0 的 worker
         args.mem_alloc_option.pool.heap_buf = pool;
         args.mem_alloc_option.pool.heap_size = POOL_BYTES;
         args.running_mode = Mode_Interp;
-        bool ok = pool && wasm_runtime_full_init(&args);
+        bool ok = pool && wasm_runtime_full_init(&args) && wasm_runtime_register_natives("env", G_ua_syms, sizeof(G_ua_syms) / sizeof(G_ua_syms[0]));
         if (ok) wasm_runtime_set_log_level(WASM_LOG_LEVEL_ERROR);
         else snprintf(G_init_err, sizeof(G_init_err), "WAMR 初始化失败");
         G_ready.store(ok ? 1 : 2);
@@ -282,14 +464,28 @@ void* worker_main(void* arg) { // 槽 (intptr_t)arg 的 worker; 槽 0 的 worker
     }
 }
 
-bool start() { // 第一次加载时调用: 启动每个槽的 worker 并等 WAMR 初始化完成
+void* killer_main(void*) { // 用户交互的取消: interrupt (python 线程) 只置标志, 这里 (musl 线程, 可以调用 WAMR) 对正在执行的 sample 调 wasm_runtime_terminate
+    while (true) {
+        uint32_t e = G_kill_ev.load();
+        for (int j = 0; j < MAXS; j++) {
+            Job& J = G_jobs[j];
+            if (!J.kill.exchange(0)) continue;
+            while (J.ilk.exchange(1)) {}
+            if (J.in_call.load()) wasm_runtime_terminate(J.inst); // in_call 期间 inst 不会被卸载
+            J.ilk.store(0);
+        }
+        fwait(G_kill_ev, e);
+    }
+}
+
+bool start() { // 第一次加载时调用: 启动每个槽的 worker 和 killer 线程, 等 WAMR 初始化完成
     if (G_ready.load()) return G_ready.load() == 1;
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 16 << 20); // WAMR 解释器按 native 栈边界检查栈溢出, musl 默认线程栈只有 128KB
-    for (intptr_t i = 0; i < MAXS; i++) {
+    for (intptr_t i = 0; i <= MAXS; i++) { // 最后一个是 killer
         pthread_t th;
-        if (pthread_create(&th, &at, worker_main, (void*)i)) {
+        if (pthread_create(&th, &at, i < MAXS ? worker_main : killer_main, (void*)i)) {
             snprintf(G_init_err, sizeof(G_init_err), "wasm 采样线程创建失败");
             G_ready.store(2);
             fwake(G_ready);
@@ -360,6 +556,13 @@ void unload(int sq) {
     WasmSamplerInternal::wait(sq);
 }
 
+void interrupt(int sq) { // 用户交互的请求取消 (python 线程调用): 让 killer 线程打断槽 sq 正在执行的 sample (纯计算死循环也能停下), 没有在执行则什么都不做
+    if (G_ready.load() != 1) return;
+    G_jobs[sq].kill.store(1);
+    WasmSamplerInternal::G_kill_ev.fetch_add(1);
+    WasmSamplerInternal::fwake(WasmSamplerInternal::G_kill_ev);
+}
+
 const char* error(int sq) { return G_jobs[sq].err; }
 
 #else // 编译时没有 WAMR: 接口照常存在, 只有真正加载时报错
@@ -379,6 +582,7 @@ bool sample_wait(int sq, int& tok) {
     return false;
 }
 void unload(int) {}
+void interrupt(int) {}
 const char* error(int sq) { return G_err[sq]; }
 
 #endif
