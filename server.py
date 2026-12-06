@@ -19,6 +19,7 @@ import user_action
 
 IMAGE_TOKEN = 248056
 THINK_END = 248069
+BW_MAX_LIMIT = 100 # backward_max_steps 的上限 (暂定)
 SAMPLING = { # 官方推荐参数 (README Best Practices), 客户端只能覆盖 temperature
     True: dict(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0),
     False: dict(temperature=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5),
@@ -572,11 +573,17 @@ def build_prompt(body): # 锁外执行: 解析消息、下载图片、拼 token 
     sopt = body.get("sample_options") # 自定义采样的选项; enable_user_action: 允许 sample 里调用 get_user_action (经 websocket 让客户端参与, 见 user_action.py)
     if sopt is not None and not isinstance(sopt, dict):
         raise BadRequest("sample_options 必须是对象")
-    ua = (sopt or {}).get("enable_user_action", False)
-    if not isinstance(ua, bool):
-        raise BadRequest("sample_options.enable_user_action 必须是 true / false")
-    if ua and body.get("sampler_cpp") is None:
-        raise BadRequest("sample_options.enable_user_action 只能和 sampler_cpp 一起用")
+    ua, back = (sopt or {}).get("enable_user_action", False), (sopt or {}).get("enable_backward", False) # enable_backward: sample 返回 -n 表示回退 n 个 (openai 只发已确认的 token, 自定义输出改经 websocket 发)
+    for k, v in (("enable_user_action", ua), ("enable_backward", back)):
+        if not isinstance(v, bool):
+            raise BadRequest(f"sample_options.{k} 必须是 true / false")
+        if v and body.get("sampler_cpp") is None:
+            raise BadRequest(f"sample_options.{k} 只能和 sampler_cpp 一起用")
+    bw_max = (sopt or {}).get("backward_max_steps") # 回退模式必填: 最多回退的 token 数 [1, BW_MAX_LIMIT], 也是确认的滞后量
+    if back and (bw_max is None or isinstance(bw_max, bool) or not isinstance(bw_max, int) or not 1 <= bw_max <= BW_MAX_LIMIT):
+        raise BadRequest(f"开了 sample_options.enable_backward 时必须给 sample_options.backward_max_steps (整数, 1 ~ {BW_MAX_LIMIT}), 当前 {bw_max!r}")
+    if not back and bw_max is not None:
+        raise BadRequest("sample_options.backward_max_steps 只能和 enable_backward 一起用")
     if body.get("sampler_cpp") is not None: # 自定义采样: C++ 源码 (接口见 wasm_sampler/prelude.h), 服务端编译成 wasm (有缓存), 代替内置采样; sampler_data: 交给 sampler_init 的二进制 (base64)
         if G_args.type != "cuda":
             raise BadRequest("自定义采样 (sampler_cpp) 只有 cuda 后端支持")
@@ -601,7 +608,7 @@ def build_prompt(body): # 锁外执行: 解析消息、下载图片、拼 token 
     return {"ids": ids, "out": out, "hashes": hashes, "thinking": enable_thinking, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
             "tools": tools is not None, "tool_props": tool_props(tools),
             "sampling": sp, "seed": seed, "n_images": len(images), "cache": cache, "cache_stats": (0, 0, 0, 0),
-            "include_usage": bool(isinstance(so, dict) and so.get("include_usage")), "wasm": wasm, "wasm_data": wasm_data, "user_action": ua}
+            "include_usage": bool(isinstance(so, dict) and so.get("include_usage")), "wasm": wasm, "wasm_data": wasm_data, "user_action": ua, "backward": back, "bw_max": bw_max or 0, "wout": wasm is not None and not back}
 
 
 def make_usage(p, n_out): # OpenAI 格式的 usage; 有的字段用 OpenAI 的名字 (cached_tokens), 其余是前缀缓存的统计, 所有字段始终存在
@@ -660,7 +667,7 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
     args = qwen.engine_args(p["ids"], embd, mask, pos3, seed=seed, max_new=G_args.ctx - len(p["ids"]), cache=p["cache"], wasm=p["wasm"], wasm_data=p["wasm_data"], tools=p["tools"], thinking=p["thinking"], **p["sampling"]) # 拿到槽位前准备好, 之后不能再出错
     slot, ticket = G_pool.acquire(p["rid"])
     buf = (ctypes.c_int * 256)()
-    wbuf = ctypes.create_string_buffer(4 << 20) if p["wasm"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
+    wbuf = ctypes.create_string_buffer(4 << 20) if p["wout"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
     started, done = False, False
     ua = p.get("ua")
     try:
@@ -669,7 +676,7 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
             ua.bind(slot)
         qwen.engine_prefill(slot, ticket, args)
         started = True
-        if p["wasm"]:
+        if p["wout"]:
             p["wasm_init_out"] = qwen.engine_wasm_out(slot, 0, wbuf) # sampler_init 的输出 (加载失败时为 None, 此时也没有任何 token)
         t1, n = time.time(), 0
         log(f"ℹ️ {p['rid']} 槽 {slot}: 拿到槽位到第一个 token {t1 - t0:.2f}s (含等待前面的 prefill)")
@@ -679,7 +686,7 @@ def generate_engine(p): # cuda 引擎模式的生成器: 视觉塔 (G_lock 内) 
                 break
             for tok in toks:
                 n += 1
-                yield tok, qwen.engine_wasm_out(slot, n, wbuf) if p["wasm"] else None # 第 i 个 token 是第 i+1 次调用
+                yield tok, qwen.engine_wasm_out(slot, n, wbuf) if p["wout"] else None # 第 i 个 token 是第 i+1 次调用
         done = True
         p["cache_stats"] = qwen.engine_cache_stats(slot) # 此时缓存已全部写完, 槽还没释放
         log(f"ℹ️ {p['rid']} 槽 {slot}: 生成 {n} tokens, decode {time.time() - t1:.2f}s, {max(n - 1, 0) / max(time.time() - t1, 1e-9):.2f} tok/s, 缓存 (命中 / 写入 KV / 输入 state / 输出 state) {p['cache_stats']}")
@@ -806,8 +813,8 @@ class Handler(BaseHTTPRequestHandler):
         if ahead > 0 and G_args.type != "cuda": # cuda 的排队在 SlotPool 里打印
             log(f"⏳ {rid[-8:]} 排队等待, 前面 {ahead} 个请求")
         ua = None
-        if p["user_action"]: # 用户交互: 响应头一开始就带 websocket 地址 (非流式也提前回头, 之后出错也只能是 200 + error 正文)
-            ua = p["ua"] = user_action.Session(self.headers.get("Host") or "%s:%d" % self.connection.getsockname()[:2])
+        if p["user_action"] or p["backward"]: # 用户交互 / 回退: 响应头一开始就带 websocket 地址 (非流式也提前回头, 之后出错也只能是 200 + error 正文)
+            ua = p["ua"] = user_action.Session(self.headers.get("Host") or "%s:%d" % self.connection.getsockname()[:2], p["user_action"], p["backward"], p["bw_max"])
         if stream or ua: # 先回响应头, 客户端排队期间也不会超时报错
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json; charset=utf-8")
@@ -858,7 +865,7 @@ class Handler(BaseHTTPRequestHandler):
             n_out += 1
             last = tok
             dec.push(tok)
-            if p["wasm"]:
+            if p["wout"]:
                 souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
         save_output(dec, p)
@@ -873,7 +880,7 @@ class Handler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if calls else ("stop" if last in qwen.EOS_IDS else "length")}],
             "usage": make_usage(p, n_out),
         }
-        if p["wasm"]: # 自定义采样的输出: init 一条 + 每 token 一条 (base64, 没写就是空串)
+        if p["wout"]: # 自定义采样的输出: init 一条 + 每 token 一条 (base64, 没写就是空串)
             resp["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
             resp["sampler_outputs"] = souts
         self.send_json(200, resp)
@@ -890,7 +897,7 @@ class Handler(BaseHTTPRequestHandler):
                 n_out += 1
                 field, new = dec.push(tok)
                 chunk = {**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]}
-                if p["wasm"]: # 自定义采样的输出 (base64, 没写就是空串); init 的输出挂在第一个 token 上 (不人造多余的消息)
+                if p["wout"]: # 自定义采样的输出 (base64, 没写就是空串); init 的输出挂在第一个 token 上 (不人造多余的消息)
                     chunk["sampler_output"] = base64.b64encode(sout or b"").decode()
                     if n_out == 1:
                         chunk["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()

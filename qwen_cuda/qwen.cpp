@@ -103,7 +103,7 @@ struct Slot {
     int n_past = 0, next_pos = 0; // 同一时刻只有 prefill 线程或 decode 线程在用
     std::atomic<int> state{0}; // 1: decode 中, 由 decode 循环推进
     std::atomic<int> cancel{0};
-    std::atomic<int> n_out{0}, done{0}; // 已生成 token 数; done: 0 进行中, 1 遇到停止 token, 2 达到长度上限, 3 取消, 4 自定义采样出错
+    std::atomic<int> n_out{0}, done{0}; // 已确认 (python 可见) 的 token 数, 见 n_gen; done: 0 进行中, 1 遇到停止 token, 2 达到长度上限, 3 取消, 4 自定义采样出错
     std::atomic<uint32_t> ver{0}; // 产生 token 或结束时 +1, qwen_next 在上面等
     int rd = 0; // qwen_next 已读到的位置
     int* out = nullptr; // 生成的 token [max_ctx], 也是 presence penalty 的历史
@@ -120,6 +120,10 @@ struct Slot {
     int tools = 0, tcs = 0; // 本请求允许函数调用 / 工具调用结构状态: 0 正常, 1 调用内, 2 刚出 </tool_call>, 3 刚出换行
     Cache::Plan* cp = nullptr; // qwen_cache_init 之后才有
     int wasm = 0, wasm_loaded = 0, think_req = 0; // 本请求用自定义采样 (wasm) / 槽的 wasm 实例还在 (下个请求不用时卸载) / 本请求开了 thinking
+    int n_gen = 0; // 已生成 token 数 (含回退模式下还可能被回退的), 只有 prefill / decode 线程用; n_out 是其中已确认 (python 可见) 的个数, 非回退模式两者相同
+    int back = 0, pbase = 0, bw_n = 0, bw_max = 0, bw_ring = 0; // 回退模式 / 第一个输出 token 的位置 / 本次 sample 请求回退的数量 / backward_max_steps / 环的项数 (bw_max + 1)
+    uint8_t* bw_st = nullptr; // 回退模式: 最近 bw_ring 个位置的槽状态 (主机内存, 显存不多占), 第 p 个位置 (已算 p 个 token 之后) 在 [p % bw_ring]; 每个请求分配, 结束释放
+    float* bw_lg = nullptr; // 同上, 对应的 logits
     char err[512] = {}; // 本请求出错 (done 为 4) 的原因, 非空表示出错
 };
 Slot G_slots[NSEQ_MAX]; // 直接模式 (qwen_eval / qwen_sample / qwen_reset) 用槽 0
@@ -369,6 +373,10 @@ void decode_step(const int* slots, const int* toks, int B) { // 槽 slots[b] 输
     Cu::h2d(G_e.in, in, sizeof(in), st);
     Cu::ck(cuGraphLaunch(G_bgraph[part][B], st), "cuGraphLaunch");
     for (int b = 0; b < B; b++) G_slots[slots[b]].n_past++, G_slots[slots[b]].next_pos++;
+    for (int b = 0; b < B; b++) { // 回退模式: 本步之后的状态同步拷回主机存进环 (每步约 150MB, 慢一点但不占显存)
+        Slot& S = G_slots[slots[b]];
+        if (S.back) Cu::d2h(S.bw_st + (size_t)(S.n_past % S.bw_ring) * SLOT_FLOATS * 4, fp(G_d_state, slots[b] * SLOT_FLOATS), SLOT_FLOATS * 4, st);
+    }
     Cu::d2h(G_dlogits, G_e.logits, (size_t)B * VOCAB * 4, st);
 }
 
@@ -603,7 +611,7 @@ void pf_flush(int sq, int p1, bool state) { // prefill 线程: 缓存点 [pf_nex
 void out_flush(int sq, bool fin) { // decode 线程: 输出的 KV 每 FLUSH 个 token 交给写盘线程一段; fin: 最后一段 + 输出缓存点 (key、state)
     Slot& S = G_slots[sq];
     Cache::Plan& P = *S.cp;
-    int a = P.out_flushed, b = S.n_past;
+    int a = P.out_flushed, b = fin ? S.n_past : std::min(S.n_past, S.pbase + S.n_out.load()); // 回退模式只写已确认 token 的 KV
     if (!fin && b - a < Cache::FLUSH) return;
     Cache::Item* it = new_item(fin ? Cache::K_FIN : Cache::K_SEG, sq);
     it->a = a, it->b = b, it->off = P.out_off;
@@ -618,7 +626,7 @@ void out_flush(int sq, bool fin) { // decode 线程: 输出的 KV 每 FLUSH 个 
     if (fin) {
         uint8_t h[32];
         Sha::Ctx c = P.out_sha; // 输出段 = prompt 末尾 (已输入) + 全部输出 token (含 <|im_end|>)
-        Sha::update(c, S.out, (size_t)S.n_out.load() * 4);
+        Sha::update(c, S.out, (size_t)S.n_gen * 4);
         Sha::final(c, h);
         Sha::init(c);
         for (int i = 0; i < P.n_pts; i++) Sha::update(c, P.hash[i], 32);
@@ -1066,7 +1074,24 @@ int wasm_check(int sq, bool ok, int tok) { // 自定义采样的结果: 出错�
     return -1;
 }
 
-int sample_slot(int sq, const float* logits, const int* hist, int n_hist) { // 引擎模式: 本请求有自定义采样时调 wasm (在该槽的 worker 线程里), 否则 sample_impl; 失败返回 -1, 原因写在 S.err
+int wasm_take(int sq, bool ok, int tok) { // 自定义采样的结果: 返回 token; -1 出错 (原因在 S.err); -2 回退 (sample 返回 -n, n 在 S.bw_n)
+    Slot& S = G_slots[sq];
+    if (ok && tok < 0) {
+        long long n = -(long long)tok;
+        int avail = S.n_gen - S.n_out.load();
+        if (!S.back) snprintf(S.err, sizeof(S.err), "sample 返回了负数 %d (回退), 但本请求没有开启 sample_options.enable_backward", tok);
+        else if (n > S.bw_max) snprintf(S.err, sizeof(S.err), "sample 返回 %d: 回退 %lld 个超过 backward_max_steps (%d)", tok, n, S.bw_max);
+        else if (n > avail) snprintf(S.err, sizeof(S.err), "sample 返回 %d: 回退 %lld 个超过当前可回退的 %d 个 (已生成 %d, 已确认 %d)", tok, n, avail, S.n_gen, S.n_out.load());
+        else {
+            S.bw_n = (int)n;
+            return -2;
+        }
+        return -1;
+    }
+    return wasm_check(sq, ok, tok);
+}
+
+int sample_slot(int sq, const float* logits, const int* hist, int n_hist) { // 引擎模式: 本请求有自定义采样时调 wasm (在该槽的 worker 线程里), 否则 sample_impl; 失败返回 -1, 原因写在 S.err; -2 见 wasm_take
     Slot& S = G_slots[sq];
     if (!S.wasm) {
         int spec[2], at;
@@ -1076,7 +1101,27 @@ int sample_slot(int sq, const float* logits, const int* hist, int n_hist) { // �
     WasmSampler::sample_post(sq, logits);
     int tok = -1;
     bool ok = WasmSampler::sample_wait(sq, tok);
-    return wasm_check(sq, ok, tok);
+    return wasm_take(sq, ok, tok);
+}
+
+void commit(Slot& S, bool barrier) { // 新 token 已加入 (n_gen) 之后: 确认到哪里 (回退模式: 状态变化的 token 不能回退, 它及之前全部确认; 否则只确认 bw_max 个之前的)
+    int c = !S.back || barrier ? S.n_gen : std::max(S.n_out.load(), S.n_gen - S.bw_max);
+    if (c > S.n_out.load()) S.n_out.store(c);
+}
+
+const float* bw_restore(int sq, int n) { // 回退 n 个 token (decode 线程): 退回位置, 从主机环把该位置的槽状态直接拷回 (同步), 返回该位置的 logits
+    Slot& S = G_slots[sq];
+    S.n_gen -= n, S.n_past -= n, S.next_pos -= n;
+    int i = S.n_past % S.bw_ring;
+    Cu::h2d(fp(G_d_state, sq * SLOT_FLOATS), S.bw_st + (size_t)i * SLOT_FLOATS * 4, SLOT_FLOATS * 4, G_dec_st);
+    Cu::ck(cuStreamSynchronize(G_dec_st), "cuStreamSynchronize"); // 下一步 decode 可能换 stream, 先拷完
+    return S.bw_lg + (size_t)i * VOCAB;
+}
+
+void bw_free(Slot& S) { // 回退模式的环 (请求结束时释放)
+    Sys::unmap(S.bw_st, (size_t)S.bw_ring * SLOT_FLOATS * 4);
+    Sys::unmap(S.bw_lg, (size_t)S.bw_ring * VOCAB * 4);
+    S.bw_st = nullptr, S.bw_lg = nullptr, S.bw_ring = 0, S.back = 0;
 }
 
 } // namespace
@@ -1137,12 +1182,21 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
             fprintf(stderr, "❌ 槽 %d 自定义采样模块加载失败: %s\n", sq, S.err);
             S.wasm = S.wasm_loaded = 0;
             S.rd = 0;
+            S.n_gen = 0;
             S.n_out.store(0);
             S.cancel.store(0);
             S.done.store(4);
             S.ver.fetch_add(1);
             fwake(S.ver);
             goto pf_end;
+        }
+        bw_free(S);
+        S.back = S.wasm && (UserAction::G_chan[sq].flags.load() & UserAction::F_BACK);
+        if (S.back) { // 回退模式: 状态环和 logits 环放主机内存 (backward_max_steps + 1 项, 匿名 mmap 按写入占物理内存), 请求结束释放
+            S.bw_max = UserAction::G_chan[sq].bw_max;
+            S.bw_ring = S.bw_max + 1;
+            S.bw_st = (uint8_t*)Sys::amap((size_t)S.bw_ring * SLOT_FLOATS * 4);
+            S.bw_lg = (float*)Sys::amap((size_t)S.bw_ring * VOCAB * 4);
         }
         Cache::Plan* P = S.cp;
         if (P) {
@@ -1174,6 +1228,7 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
         S.max_new = max_new, S.n_stop = n_stop;
         for (int i = 0; i < n_stop; i++) S.stop[i] = stop[i];
         S.rd = 0;
+        S.n_gen = 0;
         S.n_out.store(0);
         S.done.store(0);
         S.cancel.store(0);
@@ -1185,13 +1240,20 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
             P->out_start = P->out_flushed = P->n_pts ? P->pos[P->n_pts - 1] : 0;
             P->out_off = 0, P->n_segs = 0, P->out_id = Cache::G_out_seq.fetch_add(1);
         }
+        S.pbase = S.n_past;
+        if (S.back) { // prompt 末尾 (还没有输出 token) 的状态和 logits 存进环 (回退到 0 个输出时用)
+            Cu::d2h(S.bw_st + (size_t)(S.n_past % S.bw_ring) * SLOT_FLOATS * 4, fp(G_d_state, sq * SLOT_FLOATS), SLOT_FLOATS * 4);
+            memcpy(S.bw_lg + (size_t)(S.n_past % S.bw_ring) * VOCAB, G_logits, (size_t)VOCAB * 4);
+        }
         S.think = thinking;
         S.tools = tools;
         S.tcs = 0;
-        int tok = sample_slot(sq, G_logits, nullptr, 0);
+        int tok = sample_slot(sq, G_logits, nullptr, 0); // 第一个 token 时可回退数为 0, 返回负数即报错 (wasm_take 返回 -1)
+        int th0 = S.think, tc0 = S.tcs;
         if (tok >= 0) upd_state(S, tok);
         if (tok >= 0) S.out[0] = tok;
-        S.n_out.store(tok >= 0);
+        S.n_gen = tok >= 0;
+        commit(S, S.think != th0 || S.tcs != tc0);
         int fin = tok < 0 ? 4 : 0; // 4: 自定义采样出错
         const char* pe = tok >= 0 && S.wasm ? WasmSampler::pending_error(sq) : nullptr; // 输出超额被截断: 本 token 照常返回, 之后以出错结束
         if (pe) {
@@ -1206,6 +1268,8 @@ int qwen_prefill(int sq, int ticket, const int* tokens, int n, const float* embd
         if (S.c_final) fin = 0;
         if (fin) out_abort(sq);
         if (fin) {
+            bw_free(S);
+            S.n_out.store(S.n_gen); // 结束: 全部确认
             S.done.store(fin);
         } else {
             G_n_dec.fetch_add(1);
@@ -1259,16 +1323,20 @@ void qwen_cancel(int sq) { // 引擎模式: 让 decode 循环结束槽 sq, 之�
 }
 
 // 用户交互通道 (实现见 wasm_sampler.h 的 UserAction), 给 python 的 user_action.py 用
-void qwen_ua_bind(int sq, uint32_t f) { UserAction::bind(sq, f); } // qwen_prefill 之前
+void qwen_ua_bind(int sq, uint32_t f, int bw_max) { UserAction::bind(sq, f, bw_max); } // qwen_prefill 之前
 void qwen_ua_unbind(int sq) { UserAction::unbind(sq); } // 请求结束 (qwen_next 读到 0) 之后
 void qwen_ua_conn(int sq) { UserAction::G_chan[sq].flags.fetch_or(UserAction::F_CONN); }
 uint32_t qwen_ua_wait(int sq, uint32_t last) { return UserAction::wait(sq, last); }
 uint32_t qwen_ua_req(int sq, uint64_t* o) { return UserAction::req(sq, o); }
 int qwen_ua_cas(int sq, uint32_t a, uint32_t b) { return UserAction::cas(sq, a, b); }
 void qwen_ua_done(int sq, int64_t ret, uint64_t size) { UserAction::done(sq, ret, size); }
+uint32_t qwen_ua_owait(int sq, uint32_t last) { return UserAction::owait(sq, last); } // 回退模式: 等新的自定义输出发布
+int64_t qwen_ua_out(int sq, int idx, uint8_t* dst) { return UserAction::G_chan[sq].ld.load() ? WasmSampler::out_get(sq, (uint32_t)idx, dst) : -1; } // 第 idx 次调用的自定义输出, 同 qwen_wasm_out; 本次的 wasm 还没加载时 -1
 
 void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线程调用, 不返回; 每步把所有 decode 中的槽各 1 个 token 一起算 (进度对齐)
     auto finish = [](Slot& S, int why) {
+        bw_free(S);
+        S.n_out.store(S.n_gen); // 结束 (含出错 / 取消): 剩下的全部确认 (在 done 之前, qwen_next 先读 done 再读 n_out)
         out_abort((int)(&S - G_slots)); // 正常生成输出缓存点时已经清掉 out_on, 这里什么都不做
         S.state.store(0);
         G_n_dec.fetch_sub(1);
@@ -1291,13 +1359,17 @@ void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线�
                 continue;
             }
             slots[B] = s;
-            toks[B++] = S.out[S.n_out.load() - 1];
+            toks[B++] = S.out[S.n_gen - 1];
         }
         if (!B) {
             fwait(G_dec_wake, w);
             continue;
         }
         decode_step(slots, toks, B);
+        for (int b = 0; b < B; b++) { // 回退模式: 本步的 logits 存进环 (状态已在 decode_step 里存好)
+            Slot& S = G_slots[slots[b]];
+            if (S.back) memcpy(S.bw_lg + (size_t)(S.n_past % S.bw_ring) * VOCAB, G_dlogits + (size_t)b * VOCAB, (size_t)VOCAB * 4);
+        }
         int samp[NSEQ_MAX]; // 有自定义采样时: 先提交各槽的 wasm 采样 (各自的 worker 线程并行), 内置采样的槽在本线程算, 最后收齐; 没有时走原来的逐槽采样
         bool par = false;
         for (int b = 0; b < B; b++) par |= G_slots[slots[b]].wasm && !G_slots[slots[b]].c_final;
@@ -1308,12 +1380,12 @@ void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线�
                 Slot& S = G_slots[slots[b]];
                 if (S.c_final) continue;
                 if (!S.wasm) {
-                    samp[b] = sample_slot(slots[b], G_dlogits + (size_t)b * VOCAB, S.out, S.n_out.load());
+                    samp[b] = sample_slot(slots[b], G_dlogits + (size_t)b * VOCAB, S.out, S.n_gen);
                     continue;
                 }
                 int tok = -1;
                 bool ok = WasmSampler::sample_wait(slots[b], tok);
-                samp[b] = wasm_check(slots[b], ok, tok);
+                samp[b] = wasm_take(slots[b], ok, tok);
             }
         }
         for (int b = 0; b < B; b++) {
@@ -1324,15 +1396,27 @@ void qwen_decode_loop() { // 引擎模式: decode 循环, 由一个 python 线�
                 finish(S, 1);
                 continue;
             }
-            int n = S.n_out.load();
-            int tok = par ? samp[b] : sample_slot(slots[b], G_dlogits + (size_t)b * VOCAB, S.out, n);
+            int tok = par ? samp[b] : sample_slot(slots[b], G_dlogits + (size_t)b * VOCAB, S.out, S.n_gen);
+            const char* bpe = nullptr;
+            while (tok == -2) { // 回退: 撤回 S.bw_n 个 token, 用该位置的 logits 立即再采样 (同步, 其它槽等它)
+                const float* lg = bw_restore(slots[b], S.bw_n);
+                if ((bpe = WasmSampler::pending_error(slots[b]))) break; // 这次调用的输出超额被截断: 以出错结束
+                tok = sample_slot(slots[b], lg, S.out, S.n_gen);
+            }
+            if (bpe) {
+                snprintf(S.err, sizeof(S.err), "%s", bpe);
+                finish(S, 4);
+                continue;
+            }
             if (tok < 0) {
                 finish(S, 4);
                 continue;
             }
+            int n = S.n_gen, th0 = S.think, tc0 = S.tcs;
             upd_state(S, tok);
             S.out[n] = tok;
-            S.n_out.store(n + 1);
+            S.n_gen = n + 1;
+            commit(S, S.think != th0 || S.tcs != tc0);
             const char* pe = S.wasm ? WasmSampler::pending_error(slots[b]) : nullptr; // 输出超额被截断: 本 token 照常返回, 之后以出错结束
             if (pe) {
                 snprintf(S.err, sizeof(S.err), "%s", pe);

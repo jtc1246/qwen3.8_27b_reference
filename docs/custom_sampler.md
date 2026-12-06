@@ -318,6 +318,57 @@ ws = websocket.create_connection(resp.headers["sampler-ws-url"])
 for line in resp.iter_lines(): ...  # 与普通流式请求相同
 ```
 
+### 7. 回退 (sample_options.enable_backward)
+
+让 `sample` 撤回最近已经输出的若干个 token 再重新选。OpenAI 接口的内容和格式完全不变, 只是**只发出已经确认、不会再被回退的 token**, 所以发送进度会比生成慢。prelude (采样代码能用的接口) 不变。
+
+**开启**: 带 `sampler_cpp` 的请求里加 `"sample_options": {"enable_backward": true, "backward_max_steps": 20}` (可与 `enable_user_action` 同时开):
+
+| 字段 | 说明 |
+| --- | --- |
+| `enable_backward` | `true` 开启回退 |
+| `backward_max_steps` | 最多回退的 token 数, 整数 1 ~ 100, 开启回退时**必须给** (建议 20); 也是确认的滞后量, 越大发送越慢、占用越多 |
+
+没给 `backward_max_steps`、不是整数、超出 1 ~ 100, 或没开回退却给了它, 都是 400。
+
+**回退**: `sample` 返回负数 `-n` 表示撤回最近 n 个 token (`sample` 的返回值是有符号 `int`, 负数本来不合法, 没有其它含义)。服务端撤回之后, **立即用回退后那个位置的 logits 再调用一次 `sample`** (与当初在这个位置拿到的逐位相同)。采样代码要自己维护状态 (比如自己记录的已输出 token 数要减 n)。
+
+以下情况整个请求报错结束 (非流式 200 + error 正文, 流式 error 事件):
+
+- 没开 `enable_backward` 却返回了负数
+- n 超过 `backward_max_steps`
+- n 超过当前可回退的数量: 可回退的只有还没确认的 token (见下), 所以也**不能越过使状态变化的 token** (思考结束 token、`<tool_call>` / `</tool_call>` 以及 `</tool_call>` 之后的那个 token (换行或其它, 状态都会变))
+
+**确认**: 一个 token 在以下任一情况确认, 确认后才发到 openai 接口 (流式逐个发出, 非流式本来就是最后一起返回), 也才写进前缀缓存:
+
+- 它之后已经又生成了超过 `backward_max_steps` 个 token
+- 它本身或它之后有使状态变化的 token
+- 生成结束 (结束 token、上下文用完、出错、取消), 剩下的全部确认
+
+**自定义输出**: 回退模式下 `out` 的内容**不进 openai 响应** (没有 `sampler_init_output` / `sampler_outputs` / `sampler_output` 字段), 而是每次 `sampler_init` / `sample` 返回后立即经 websocket 发出 `{"type": "sampler_output", "output_base64": "..."}`, 不等确认, 回退的那次调用也有。纯发送, 客户端不回复; 没连上时一直排队, 连上后一次发完。服务端不会主动把最新的 (未确认的) token 发到 websocket, 需要的话由采样代码自己写进输出。websocket 与用户交互共用同一个 (开了任意一种就有 `sampler-ws-url`), 按 `type` 区分; 消息顺序与调用顺序一致 (一次调用里先是它的 `request_user_action`, 返回后是它的 `sampler_output`); 断开规则相同: 任何一个连接断开都取消整个请求。
+
+没有开用户交互时 `sample` 的超时照旧 (指令数上限)。
+
+```cpp
+// 样例 (backward_max_steps 20): 贪心, 生成到第 10 个 token 时撤回 4 个 (重新生成的结果与不回退时相同, 只是演示接口)
+int G_k = 0; // 已输出的 token 数 (自己维护)
+bool G_done = false;
+void sampler_init(bool, bool, void*, uint64_t, void*, int&) {}
+int sample(void* data, void* out, int& out_len) {
+    if (G_k == 10 && !G_done) {
+        G_done = true;
+        G_k -= 4;
+        return -4; // 回退 4 个, 之后立即用输出了 6 个 token 时的 logits 再调用一次
+    }
+    if (G_k >= 30) return QS_IM_END;
+    const float* h = (const float*)data;
+    int b = 0;
+    for (int i = 1; i < QS_N_TEXT; i++) if (h[i] > h[b]) b = i;
+    G_k++;
+    return b;
+}
+```
+
 ## 二、内部实现
 
 涉及的文件: `server.py` (请求字段)、[wasm_sampler.py](../wasm_sampler.py) (编译和缓存)、[wasm_sampler/prelude.h](../wasm_sampler/prelude.h) (强制包含的头文件)、[qwen_cuda/wasm_sampler.h](../qwen_cuda/wasm_sampler.h) (运行时)、`qwen_cuda/qwen.cpp` (接入采样和 decode 循环)、[tests/test_wasm_sampler.py](../tests/test_wasm_sampler.py)。
@@ -394,3 +445,12 @@ for line in resp.iter_lines(): ...  # 与普通流式请求相同
 - **openai 连接**: 阻塞期间不写数据, 靠写失败发现不了断开, 所以每个会话一个线程 `poll(POLLRDHUP)` 监视请求的 socket (POLLHUP / POLLERR 也算), 对端关闭即取消; 写失败也取消; 不加 keepalive 等额外检测, 只认正式的断开 / 出错通知
 - **取消即关闭两个连接**: `cancel` 发 websocket 关闭帧并 shutdown, 同时 shutdown openai 连接 (请求线程之后的写入失败, 按断开处理), 不等生成收尾 (qwen 的 prefill 中途不能打断, 不能等它)
 - **router**: 改写 `sampler-ws-url` 头并记下 id → 后端端口 (连接时取走, 只能一次; 请求结束删除), `GET /sampler_ws/<id>` 原样把握手和后续字节双向转发给后端; 用户交互请求另有线程监视客户端连接, 关闭时 shutdown 上游连接, 后端据此取消
+
+### 8. 回退的实现
+
+涉及 `server.py` (参数检查)、[user_action.py](../user_action.py) (绑定时把模式和 `backward_max_steps` 交给引擎, 输出转发)、[qwen_cuda/wasm_sampler.h](../qwen_cuda/wasm_sampler.h) (输出发布后唤醒)、`qwen_cuda/qwen.cpp`、[tests/test_backward.py](../tests/test_backward.py)。prelude 和编译不变。
+
+- **模式**: python 绑定通道时带 `F_UA` / `F_BACK` 和 `backward_max_steps` (开了任意一种才绑定、才有 websocket); 回退模式的输出 store 调用次数上限放到 2^26 (回退会让调用次数多于 token 数, virtual 预留)
+- **回退**: `sample` 返回负数时 检查后把该位置的 DeltaNet / conv 槽状态从主机环直接拷回显存原位置 (H2D 后同步), 退回 `n_past` / `next_pos` (KV 按位置覆盖), 从 logits 环取回该位置的 logits, 在 decode 线程里立即同步再采样一次 (其它槽等它)。状态环放**主机内存**, 显存占用完全不变、没有第二份: 每个回退请求分配 (backward_max_steps + 1) × 149.6MB (100 时约 15GB, 匿名 mmap 按写入占物理内存), 请求结束释放; 每步 decode 的 graph 之后在同一 stream 上同步把新状态 D2H 拷进 `[n_past % 项数]`, prefill 结束时存 prompt 末尾的状态。每步多约 150MB 的 D2H, decode 会变慢 (测试采样器下约 35 tok/s, 其中还有采样器自己对全词表做哈希的开销); 实测回退后重新 decode 的 logits 与第一次逐位相同
+- **确认**: 引擎记两个数, 已生成 (含可能被回退的) 与已确认; 每个新 token 后: 非回退模式或状态 (思考 / 工具调用状态机) 变化 → 全部确认, 否则确认到 "已生成 - backward_max_steps"; 结束时全部确认。可回退数 = 已生成 - 已确认。槽的 `n_gen` 是已生成数, 原来的 `n_out` 只表示已确认 (python 的 `qwen_next` 只读到它为止, 读取逻辑不用改); 非回退模式两者始终相同。输出 KV 的定期写盘只写到已确认的位置, 结束时的输出缓存点照常 (此时全部已确认)
+- **输出转发**: 每次调用的输出发布后 bump 通道的 `oc` (futex), python 转发线程醒来读新输出 (`<lib>_ua_out`), 转成 `sampler_output` 发出或排队; 发 `request_user_action` 前先把已发布的输出转发完 (同一把锁), 保证顺序。通道另有 `ld` 标志: 绑定时清零, wasm 加载并重置输出 store 后才置 1, 之前转发线程读不到 (否则会读到同一槽上一个请求留下的输出)

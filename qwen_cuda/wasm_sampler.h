@@ -27,7 +27,7 @@ namespace {
 namespace UserAction {
 
 const int MAXS = 8; // 与 WasmSampler::MAXS 相同
-const uint32_t F_BOUND = 1, F_CONN = 2, F_CLOSED = 4; // flags: 已绑定 (本槽当前请求开了用户交互) / websocket 已连上 / 请求已取消
+const uint32_t F_BOUND = 1, F_CONN = 2, F_CLOSED = 4, F_UA = 8, F_BACK = 16; // flags: 已绑定 (本槽当前请求开了用户交互或回退) / websocket 已连上 / 请求已取消 / 用户交互模式 / 回退模式
 const uint32_t S_IDLE = 0, S_POSTED = 1, S_BUSY = 2, S_WAIT = 3, S_DONE = 4, S_ABANDON = 5;
 
 struct Chan {
@@ -35,6 +35,9 @@ struct Chan {
     std::atomic<uint32_t> ev{0}; // 提交请求 / 取消 / 解绑时 +1, python 服务线程在上面等
     std::atomic<uint32_t> wk{0}; // 完成 / 取消 / 解绑时 +1, native (get_user_action / 睡眠) 在上面等
     std::atomic<uint32_t> stage{0}; // 0 初始化阶段, 1 输出阶段 (第一次 sample 起)
+    std::atomic<uint32_t> oc{0}; // 回退模式: 每次调用的自定义输出发布后 / 解绑时 +1, python 的输出转发线程在上面等
+    std::atomic<uint32_t> ld{0}; // 本次绑定的 wasm 已加载 (输出 store 已重置): 绑定时清零, 之前 store 里还是上一个请求的输出, 不能给转发线程读
+    int bw_max = 0; // 回退模式: 请求的 backward_max_steps (绑定时写, prefill / decode 线程读)
     uint64_t req[4] = {}; // native 地址: data, data_len, result, result_buf_size
     int64_t ret = 0;
     uint64_t res_size = 0;
@@ -55,11 +58,13 @@ bool dead(Chan& C) { // 未绑定或已取消: native 必须终止 wasm
     uint32_t f = C.flags.load();
     return !(f & F_BOUND) || (f & F_CLOSED);
 }
-void bind(int s, uint32_t f) { // f 只看 F_CONN / F_CLOSED (绑定前 websocket 已连上 / 请求已取消: 加载时直接失败, 不做 prefill)
+void bind(int s, uint32_t f, int bw_max) { // f: F_UA / F_BACK 模式, F_CONN (绑定前 websocket 已连上), F_CLOSED (请求已取消: 加载时直接失败, 不做 prefill); bw_max: 回退模式的 backward_max_steps
     Chan& C = G_chan[s];
+    C.bw_max = bw_max;
     C.st.store(S_IDLE);
     C.stage.store(0);
-    C.flags.store(F_BOUND | (f & (F_CONN | F_CLOSED)));
+    C.ld.store(0);
+    C.flags.store(F_BOUND | (f & (F_CONN | F_CLOSED | F_UA | F_BACK)));
     bump(C.ev);
 }
 void unbind(int s) {
@@ -67,6 +72,7 @@ void unbind(int s) {
     C.flags.store(0);
     bump(C.ev);
     bump(C.wk);
+    bump(C.oc);
 }
 bool close(int s) { // 取消 (只对已绑定的): 唤醒所有等待方; 返回是否已绑定
     Chan& C = G_chan[s];
@@ -83,6 +89,12 @@ uint32_t wait(int s, uint32_t last) { // python: 等 ev 不再是 last, 返回�
     Chan& C = G_chan[s];
     uint32_t e;
     while ((e = C.ev.load()) == last) fx(C.ev, 128, e);
+    return e;
+}
+uint32_t owait(int s, uint32_t last) { // python 输出转发线程: 等 oc 不再是 last, 返回新值
+    Chan& C = G_chan[s];
+    uint32_t e;
+    while ((e = C.oc.load()) == last) fx(C.oc, 128, e);
     return e;
 }
 uint32_t req(int s, uint64_t* o) { // python: 当前状态 + 请求的 4 个值 (状态先读, native 是先写请求再置 1)
@@ -117,6 +129,8 @@ const int INSN_LIMIT = 2000000000; // 每次调用 (全局构造 / sampler_init 
 const uint32_t POOL_BYTES = 1u << 30; // WAMR 内部分配的内存池, mmap 后按需占用物理内存
 const uint64_t OUT_CAP = 4 << 20; // 自定义输出缓冲 (prelude 的 qs_output) 4MB
 const uint64_t QUOTA_INIT = 1 << 20, QUOTA_TOK = 2 * (VOCAB + 1000); // 输出额度: sampler_init 1MB, 每 token 2*(词表+1000), 未用完累积
+const uint64_t BACK_STORE = 48ull << 30; // 回退模式的输出 store 预留 (virtual, 按需占物理内存)
+const uint32_t BACK_CALLS = 1u << 26; // 回退模式的调用次数上限 (offs 表虚拟预留)
 
 struct Job {
     std::atomic<uint32_t> seq{0}, done{0}; // 调用方 seq + 1 提交 (worker 在 seq 上等), worker 做完后 done = seq (调用方在 done 上等)
@@ -140,7 +154,8 @@ struct Job {
     uint32_t offs_cap = 0;
     std::atomic<uint32_t> n_calls{0}; // 已完成且输出已入 store 的调用数 (release 发布)
     uint64_t quota = 0; // 剩余输出额度 (只有 worker 访问)
-    bool ua = false; // 当前实例是用户交互模式 (加载时通道已绑定): 允许 UA 导入, sample 没有指令数上限
+    bool ua = false; // 当前实例是用户交互模式 (加载时通道带 F_UA): 允许 UA 导入, sample 没有指令数上限
+    bool back = false; // 当前实例是回退模式 (加载时通道带 F_BACK): 每次输出发布后唤醒 python 转发线程
     std::atomic<uint32_t> kill{0}, in_call{0}, ilk{0}; // 取消请求 (killer 线程处理) / 正在执行用户交互模式的 sample / 保护 in_call 与 inst 的自旋锁 (worker 与 killer 之间)
     // 以下只有 worker 访问
     uint8_t* buf = nullptr;
@@ -304,6 +319,7 @@ bool collect_out(Job& J, const char* what, bool is_init) { // 调用结束后收
     J.offs[n] = start + wr;
     J.quota -= wr;
     J.n_calls.store(n + 1, std::memory_order_release);
+    if (J.back) UserAction::bump(UserAction::G_chan[&J - G_jobs].oc);
     return true;
 }
 
@@ -323,6 +339,7 @@ bool load(Job& J) {
         }
     }
     J.n_calls.store(0, std::memory_order_relaxed);
+    UserAction::G_chan[&J - G_jobs].ld.store(1); // store 已重置, 之后的输出属于本次绑定
     J.quota = QUOTA_INIT;
     J.qerr[0] = 0;
     if (J.buf_cap < J.n_wasm) {
@@ -339,8 +356,9 @@ bool load(Job& J) {
     J.mod = wasm_runtime_load(J.buf, J.n_wasm, J.err, sizeof(J.err));
     if (!J.mod) return false;
     int sq = (int)(&J - G_jobs);
-    J.ua = UserAction::G_chan[sq].flags.load() & UserAction::F_BOUND;
-    if (J.ua && UserAction::dead(UserAction::G_chan[sq])) { // 用户交互的请求已取消: 不再初始化, 也不做 prefill
+    uint32_t fl = UserAction::G_chan[sq].flags.load();
+    J.ua = fl & UserAction::F_UA, J.back = fl & UserAction::F_BACK;
+    if ((fl & UserAction::F_BOUND) && UserAction::dead(UserAction::G_chan[sq])) { // 用户交互 / 回退的请求已取消: 不再初始化, 也不做 prefill
         snprintf(J.err, sizeof(J.err), "%s", UA_CANCELLED);
         return false;
     }
@@ -523,6 +541,10 @@ bool load(int sq, const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_
     J.wasm = wasm, J.n_wasm = n, J.cdata = cdata, J.n_cdata = n_cdata, J.thinking = thinking, J.tools = tools;
     J.out_reserve = QUOTA_INIT + ((uint64_t)max_new + 2) * QUOTA_TOK;
     J.max_calls = (uint32_t)max_new + 4;
+    if (UserAction::G_chan[sq].flags.load() & UserAction::F_BACK) { // 回退模式调用次数不定 (多于 token 数): 按上限预留 (virtual)
+        J.out_reserve = std::max(J.out_reserve, BACK_STORE);
+        J.max_calls = BACK_CALLS;
+    }
     WasmSamplerInternal::post(sq, 1);
     return WasmSamplerInternal::wait(sq);
 }
@@ -544,7 +566,7 @@ void sample_post(int sq, const float* logits) { // 提交采样, 不等 (logits 
     WasmSamplerInternal::post(sq, 2);
 }
 
-bool sample_wait(int sq, int& tok) { // tok: sample 的返回值 (未检查是否合法); 失败时 error(sq) 是原因
+bool sample_wait(int sq, int& tok) { // tok: sample 的返回值 (未检查是否合法, 回退模式下负数表示回退); 失败时 error(sq) 是原因
     bool ok = WasmSamplerInternal::wait(sq);
     tok = G_jobs[sq].ret;
     return ok;
