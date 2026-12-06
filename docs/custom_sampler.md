@@ -303,7 +303,7 @@ int ask(const void* d, uint64_t n, void* r, uint64_t cap, uint64_t& sz) { // 最
 - 只能连接一次: 第二次连接、请求结束之后、不存在的 id 都是 404; 没有认证, id 对就行
 - 都是文本帧 (JSON, 二进制数据用 base64): 服务端发 `{"type": "request_user_action", "data_base64": "..."}`, 客户端发 `{"type": "user_response", "data_base64": "..."}`; 其它内容视为不合法 (请求取消)
 - 请求正常结束时服务端关闭 websocket (1000), 请求取消时 1001
-- 通过 `router.py` 时, 响应头里的地址被改成 router 自己的地址, websocket 由 router 原样转发给对应后端 (同样只能连接一次)
+- 通过 `router.py` 时, router 把客户端的 Host 透传给后端, 所以地址本来就是 router 的地址; `/sampler_ws/` 的连接由 router 原样转发给 cuda 后端 (同样只能连接一次)
 
 **注意**:
 
@@ -444,7 +444,7 @@ int sample(void* data, void* out, int& out_len) {
 - **超时**: 用户交互模式的 `sample` 调用时指令数上限设为 -1 (不限); 开 thread-mgr 后 20 亿条指令的死循环测试耗时与之前相同 (2.3s, 之前 2.4~3.2s)
 - **openai 连接**: 阻塞期间不写数据, 靠写失败发现不了断开, 所以每个会话一个线程 `poll(POLLRDHUP)` 监视请求的 socket (POLLHUP / POLLERR 也算), 对端关闭即取消; 写失败也取消; 不加 keepalive 等额外检测, 只认正式的断开 / 出错通知
 - **取消即关闭两个连接**: `cancel` 发 websocket 关闭帧并 shutdown, 同时 shutdown openai 连接 (请求线程之后的写入失败, 按断开处理), 不等生成收尾 (qwen 的 prefill 中途不能打断, 不能等它)
-- **router**: 改写 `sampler-ws-url` 头并记下 id → 后端端口 (连接时取走, 只能一次; 请求结束删除), `GET /sampler_ws/<id>` 原样把握手和后续字节双向转发给后端; 用户交互请求另有线程监视客户端连接, 关闭时 shutdown 上游连接, 后端据此取消
+- **router**: 没有自定义采样专用的逻辑: 请求头除逐跳头外全部透传 (含 Host, 后端据此生成的 `sampler-ws-url` 就指向 router), 响应头原样转回; `GET /sampler_ws/...` 一律原样转给 cuda 后端 (握手头全部透传, 之后双向搬字节, id 是否有效由后端判断), 没启动 cuda 则 404; 每个转发的请求都有线程监视客户端连接, 关闭时 shutdown 上游连接 (后端长时间不出数据时也能发现断开)
 
 ### 8. 回退的实现
 

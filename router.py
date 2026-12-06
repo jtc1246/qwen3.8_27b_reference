@@ -9,8 +9,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 READY_RE = re.compile(r"服务已启动 http://\S+:(\d+)/v1") # 对应 server.py 启动完成的那行日志
 G_children = {} # 后端名 -> {"proc", "port", "models", "dead"}, 按 qwen.LIBS 的顺序
 G_started = False
-G_ws = {} # 自定义采样用户交互的 websocket id -> 后端端口 (请求进行中、还没被连接过的)
-G_ws_lock = threading.Lock()
+HOP = ("connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade") # 逐跳头, 不转发给后端
 
 
 def log(msg): # 整行一次写入, 避免多线程日志接在一起
@@ -67,18 +66,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/health":
             self.send_json(200, {"status": "ok"})
             return
-        if self.path.startswith("/sampler_ws/"):
-            with G_ws_lock:
-                port = G_ws.pop(self.path[len("/sampler_ws/"):], None) # 只能连接一次
-            if port is not None:
-                self.proxy_ws(port)
-                return
+        if self.path.startswith("/sampler_ws/") and "cuda" in G_children: # 自定义采样的 websocket: 只有 cuda 后端支持, 原样转给它 (id 是否有效由后端判断)
+            self.proxy_ws(G_children["cuda"]["port"])
+            return
         self.send_error_json(404, f"未知路径 {self.path}")
 
-    def proxy_ws(self, port): # websocket 原样转发 (握手请求改 Host 后发给后端, 之后双向搬字节); 任何一端关闭都传给另一端
+    def proxy_ws(self, port): # websocket 原样转发 (握手请求的头全部透传, 之后双向搬字节); 任何一端关闭都传给另一端
         up = socket.create_connection(("127.0.0.1", port))
-        hdr = "".join(f"{k}: {v}\r\n" for k, v in self.headers.items() if k.lower() != "host")
-        up.sendall(f"GET {self.path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        hdr = "".join(f"{k}: {v}\r\n" for k, v in self.headers.items())
+        up.sendall(f"GET {self.path} HTTP/1.1\r\n{hdr}\r\n".encode())
         self.close_connection = True
         def down(): # 后端 -> 客户端; 后端关闭后关掉客户端连接 (客户端 -> 后端的读随之结束)
             try:
@@ -124,25 +120,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.forward(hit[0], body)
 
-    def forward(self, name, body): # 原样转发给子进程, 响应边收边回 (流式 SSE 也一样); 客户端断开时关闭上游连接, 子进程随即停止生成
-        port = G_children[name]["port"]
-        conn = http.client.HTTPConnection("127.0.0.1", port)
-        sent, sid, stop, wth = False, None, None, None
+    def forward(self, name, body): # 原样转发给子进程 (请求头除逐跳头外全部透传, 含 Host), 响应边收边回 (流式 SSE 也一样); 客户端断开时关闭上游连接, 子进程随即停止生成
+        conn = http.client.HTTPConnection("127.0.0.1", G_children[name]["port"])
+        sent, stop, wth = False, None, None
         try:
             conn.connect()
             up = conn.sock # 响应是 HTTP/1.0 时 getresponse 之后 conn.sock 会被置空, 先留住
-            conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+            stop = os.pipe()
+            wth = threading.Thread(target=watch_client, args=(self.connection, up, stop[0]), daemon=True)
+            wth.start()
+            conn.putrequest("POST", "/v1/chat/completions", skip_host=True, skip_accept_encoding=True)
+            for k, v in self.headers.items():
+                if k.lower() not in HOP:
+                    conn.putheader(k, v)
+            conn.endheaders(body)
             resp = conn.getresponse()
             self.send_response(resp.status)
             for k, v in resp.getheaders():
-                if k.lower() == "sampler-ws-url": # 自定义采样用户交互: websocket 地址改成路由自己, 连接时按 id 转发到该后端
-                    sid = v.rsplit("/", 1)[1]
-                    with G_ws_lock:
-                        G_ws[sid] = port
-                    v = f"ws://{self.headers.get('Host') or '%s:%d' % self.connection.getsockname()[:2]}/sampler_ws/{sid}"
-                    stop = os.pipe()
-                    wth = threading.Thread(target=watch_client, args=(self.connection, up, stop[0]), daemon=True)
-                    wth.start()
                 if k.lower() not in ("server", "date", "connection", "transfer-encoding"):
                     self.send_header(k, v)
             self.end_headers()
@@ -160,9 +154,7 @@ class Handler(BaseHTTPRequestHandler):
             if not sent:
                 self.send_error_json(502, f"转发到后端 {name} 失败: {e}")
         finally:
-            if sid is not None:
-                with G_ws_lock:
-                    G_ws.pop(sid, None)
+            if wth is not None:
                 os.write(stop[1], b"x") # 监视线程可能已因客户端关闭而退出, 读端此时还开着, 不会写失败
                 wth.join()
                 os.close(stop[0])
@@ -170,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
 
-def watch_client(conn, up, stop_r): # 用户交互的请求: 客户端连接关闭时关掉上游连接 (阻塞在 get_user_action 时没有数据可写, 靠写失败发现不了), 后端据此取消
+def watch_client(conn, up, stop_r): # 客户端连接关闭时关掉上游连接 (后端长时间不出数据时, 例如阻塞在 get_user_action, 靠写失败发现不了), 后端据此取消
     p = select.poll()
     p.register(conn.fileno(), select.POLLRDHUP) # POLLHUP / POLLERR 总会报告
     p.register(stop_r, select.POLLIN)
