@@ -71,7 +71,7 @@
 - [docs/python_impl.md](docs/python_impl.md): python 部分 (服务、路由、tokenizer、拼 prompt、缓存) 的完整实现和内部机制
 - [docs/custom_sampler.md](docs/custom_sampler.md): 自定义采样 (CUDA) 的使用方式 (接口、代码写法、token 范围、样例) 和内部实现
 - [docs/npu_hw.md](docs/npu_hw.md): 昇腾 310P 硬件特性与 NPU 实现的设计约束
-- `notes/`: 开发过程中的调研与实验记录 (并行 decode、状态缓存/量化、tokenization、大 MoE 可行性), 不是使用文档
+- `notes/`: 开发过程中的调研与实验记录 (并行 decode、状态缓存/量化、tokenization、大 MoE 可行性、低位宽量化精度实验), 不是使用文档
 
 ## 环境准备
 

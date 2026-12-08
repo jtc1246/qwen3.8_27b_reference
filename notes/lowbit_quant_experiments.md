@@ -1,0 +1,182 @@
+# 低位宽量化精度实验 (GPTQ 2/3/4bit × GGUF k/i-quant, 2026-12-07~08)
+
+目的: 为 310P NPU 的 W2A8/W3A8 路线提供精度证据。Qwen3.8-27B 作为 GLM-5.3 之前的试验场
+(官方 bf16 母版可得、规模小一个量级)。NPU kernel 侧的速度结论见第 7 节。
+实验脚本 (seq_quant.py / gen_daily.py / eval_daily.py / eval_mix.py / gguf_to_hf.py / check_export.py 等)
+保存在仓库外的实验目录, 本文为正式记录。
+
+## 0. 结果总表 (统一标准)
+
+评测方法与指标定义见第 4 节; bf16 基线回答区 ppl 1.401, top1 噪声 ±1.5pp。
+"GPTQ-FFN + attn q4_K" 是镜像 GLM 部署的混合量化方式 (FFN=GPTQ 变量, 注意力=llama.cpp q4_K 固定);
+混合行的名义 bpw 为两部分按参数量 (69%/31%) 加权。按 top1 排序:
+
+| 配置 | 量化方式 | 名义 bpw | 回答区 ppl | top1 | 近似 KL |
+|---|---|---|---|---|---|
+| bf16 (基准) | — | 16 | 1.401 | — | — |
+| FFN int4 g128 + attn q4_K | 混合 (GLM 镜像) | ~4.2 | 1.470 | 92.12% | 0.045 |
+| int4 g128 全模型 | GPTQ | 4.125 | 1.477 | 91.60% | 0.048 |
+| RedHat int4 | AWQ+GPTQ | 4.125 | 1.474 | 90.99% | 0.047 |
+| Q3_K_M | GGUF k-quant | ~3.9 混合 | 1.479 | 90.15% | 0.056 |
+| IQ3_XXS | GGUF i-quant | 3.06 | 1.557 | 87.46% | 0.099 |
+| Q2_K | GGUF k-quant | ~2.6 混合 | 1.641 | 84.58% | 0.163 |
+| FFN int3 g128 + attn q4_K | 混合 (GLM 镜像) | ~3.6 | 1.675 | 83.80% | 0.165 |
+| int3 g128 全模型 | GPTQ | 3.125 | 1.785 | 81.18% | 0.233 |
+| IQ2_XXS | GGUF i-quant | 2.06 | 2.126 | 76.30% | 0.372 |
+| IQ1_M | GGUF i-quant | 1.75 | 2.968 | 67.79% | 0.690 |
+| FFN int2 g32 + attn q4_K | 混合 (GLM 镜像) | ~3.1 | 3.254 | 65.92% | 0.774 |
+| FFN int2 g64 + attn q4_K | 混合 (GLM 镜像) | ~2.9 | 4.164 | 61.11% | 1.021 |
+| int2 g32 全模型 | GPTQ | 2.5 | 5.072 | 58.36% | 1.177 |
+| FFN int2 g128 + attn q4_K | 混合 (GLM 镜像) | ~2.9 | 5.757 | 57.61% | 1.316 |
+| int2 g64 全模型 | GPTQ | 2.25 | 8.076 | 52.46% | 1.632 |
+| int2 g128 全模型 | GPTQ | 2.125 | 13.00 | 46.47% | 2.075 |
+
+核心结论:
+
+- **GLM 现行部署 (专家 int4 GPTQ + 注意力 q4_K) 对应 92.1% top1 档, 健康**。
+- **专家纯均匀 2bit 判不可用**: 注意力保 q4_K 的镜像配置下, 最好的 g32 也只有 65.9% top1 / ppl 3.25,
+  低于全模型 1.75bpw 的 IQ1_M (67.8%); 组大小 128→64→32 单调改善但斜率远不够。
+- **专家 3bit ≈ 83.8% top1 / ppl 1.68**, 可用边缘偏上 (GLM 大 MoE 预计更好); 但 W3A8 kernel 比 W4A8 慢 40%, 价值只在容量。
+- **同 bpw 下 VQ/非均匀格点碾压均匀格点** (IQ2_XXS 2.06bpw 76.3% >> int2 g32 2.5bpw 58.4%@全量化口径);
+  VQ 在 310P 因向量查表墙不可部署 → 310P 低位的现实出路是**混合位宽分配** (Q2_K 式: 敏感矩阵高位) 或训练类方法。
+- **低位宽评测必须 on-policy**: int2 g128 在同分布 held-out 文本上仅 ppl +33%, 在模型自己的贪心路径上 ppl ×9.3 / top1 46%。
+
+## 1. 量化环境
+
+独立 python 3.13 环境: llmcompressor 0.15.0 + compressed-tensors 0.20.1 + torch 2.14.1 (CUDA 13 构建) +
+transformers 5.21.0 + torchvision 0.29.2。注意: llmcompressor 的依赖钉死 torch≤2.14.1 / transformers≤5.21.0,
+不要装进推理引擎的环境 (会把引擎的 torch/transformers 降级), 必须单独建环境。
+容器内若 libcuda.so.1 不在 ldconfig 缓存, triton 会报 "libcuda.so cannot found", 需设 TRITON_LIBCUDA_PATH
+指向其所在目录; 另外 triton 的 @jit 函数不能定义在 stdin/heredoc 里 (inspect 拿不到源码), 测试要写成 .py 文件。
+母版 = 官方 Qwen/Qwen3.8-27B bf16 (逐分片 sha256 校验)。
+
+## 2. GPTQ 管线 (自写断点驱动 seq_quant.py)
+
+设计动机: llm-compressor 的 oneshot 无断点, 小时级任务一崩全丢, 不满足"任何时刻中断损失 ≤5 分钟"的硬性要求。
+
+**结构**: 复用 llm-compressor 的全部数值语义 (session.initialize → calibration_start →
+每层 [pass1 喂样本积累 Hessian → sequential_epoch_end 压缩本层 → disable_hooks pass2 用量化后权重产生下层输入]
+→ calibration_end → finalize), 自己只拥有层循环与落盘。进层前的 prelude (embed/rope/双 mask 按 layer_types 选)
+自复刻自 Qwen3_5TextModel.forward。每层落盘三件套 (原子写): 层 state_dict + 边界激活 (A/B 槽交替) + 进度标记;
+恢复只需边界激活 + 进度 (已完成层产物仅导出时用), 秒级恢复, 损失 ≤ 正在算的一层 (全量规格 ~40-80s/层)。
+
+**验收 (双重逐位)**: ① 2 层截断模型上与库版 sequential 管线对比, 全部量化张量逐位一致
+(仅 offset-norm 快照约定差常数 1, 自洽); ② 层 2 处 kill -9 后续跑, 与一次跑完的全部产物+激活逐位一致。
+
+**配方** (对齐 RedHat INT4 官方复现脚本, 唯一变量是位宽/组): GPTQModifier, int 对称, group 128
+(g64/g32 走 config_groups), actorder=static (求解期列重排, checkpoint 列序不变), damp 0.01,
+无 AWQ (v1; AWQ 是位宽感知的 — 格点搜索用模块上挂的 W{bits}A16 scheme 做假量化, 平滑产物不能跨位宽共用)。
+ignore: 视觉塔 / lm_head / embed_tokens / linear_attn.in_proj_a / in_proj_b。
+
+**校准数据来源**: HuggingFace 数据集 `mlabonne/open-perfectblend` (多来源 SFT 对话混合, 即 RedHat 官方
+量化 Qwen3.8-27B 时用的同一数据集), 取 train split 前 512 条, shuffle(seed=42), 每条按官方 chat 模板渲染为
+完整多轮对话 token 流 (add_generation_prompt=False, add_special_tokens=False), 截断到 4096 token, batch=1。
+与 RedHat 复现脚本逐行一致, 使自制 int4 与 RedHat int4 可直接对标。
+每档 64 层 ~80 分钟 (全 Linear) / ~60 分钟 (仅 FFN)。
+
+**踩坑** (全部已修): ① session.initialize 后参数被 offload 机制收回 CPU, 自己 to(cuda) 无效,
+必须 set_onload_device + subgraph_onload/offload_modules 按库方式管理; ② offset-norm 转换新建的模块在 CPU;
+③ **offload 托管下 load_state_dict 静默不生效** (续跑后导出变成原始权重的 RTN + 垃圾 scale → NaN),
+必须 update_offload_parameter 写入; ④ 导出要先 modify_save_pretrained(model) 再 save_pretrained(save_compressed=True),
+否则存成未打包的假量化 bf16 且无 quantization_config。离线校验工具 check_export.py (解包 int × scale vs 断点权重逐位)。
+
+产物 (compressed-tensors pack-quantized, nibble=q+2^(b-1) 偏移存储):
+int4 18.12 / int3 15.28 / int2 12.45 / int2-g64 12.81 / int2-g32 13.51 GiB。
+
+## 3. GGUF 管线 (llama.cpp master 8b8662c3)
+
+构建: 旧 binutils 不认 gcc -march=native 在新 CPU 上发出的 AVX-VNNI 指令 → `-DGGML_NATIVE=OFF -DGGML_AVX2=ON` 等;
+无完整 CUDA toolkit 时可用 conda 的 nvcc + pip nvidia cu13 包的头/库拼一个合并 toolkit 目录
+(include 与 lib64 都做软链合并; .cu 编译还要把两处 include 加进 CMAKE_CUDA_FLAGS), nvml.h 取自 conda-forge
+的 cuda-nvml-dev, 链接驱动自带的 libnvidia-ml.so.1。
+
+流程: convert_hf_to_gguf → bf16 GGUF (54.7GB) → llama-imatrix (GPU, 校准文本 = 与 GPTQ 完全同批的 512 条
+对话渲染文本, 1.2M 字符) → llama-quantize 五档 (Q3_K_M / Q2_K / IQ3_XXS / IQ2_XXS / IQ1_M),
+**必须带两个 tensor-type 覆盖**:
+
+- `--tensor-type ssm_beta_alpha=bf16`: **该版转换器把 DeltaNet 门控 (in_proj_b/a) 融合成一个 bf16 张量且
+  默认量化规则不保护它** (旧版转换器拆成 ssm_alpha/beta 两个 F32 天然安全, 社区 Q4_K_M 即旧版且 ssm_out 还保 Q8/Q6);
+  不保护则任何默认量化都量到门控链 (= RedHat/GPTQ 口径里不量化的张量)。
+  实测该保护对 Q3_K_M 仅改善 KLD 0.402→0.390 — 架构整体敏感是主因, 但口径上必须与 GPTQ 的 ignore 对齐。
+- `--tensor-type blk.64=q8_0`: GGUF 带 MTP 层 (blk.64), 前向不经过它 → imatrix 无数据 → 超低位 iq 档直接拒绝。
+
+## 4. 评测方法 (演进后统一为单一标准)
+
+初版用了两套口径 (transformers held-out 回答区近似 KL / llama.cpp 全文精确 KL), 用 4bit top1 锚定 —
+不是同一标准, **已作废** (教训: 跨家族对比必须同覆盖、同指标、同参考)。以下为终版统一标准。
+
+### 4.1 评测集: 12 个日常问题 + bf16 贪心基准
+
+12 个自拟日常问题 (中英混合, 与校准语料完全无关), 每题一条单轮 user 消息:
+
+1. 早上起床总觉得很困, 有什么改善睡眠质量的实用建议?
+2. 周末想做一顿简单又好吃的晚餐, 推荐两个家常菜做法, 步骤简短些。
+3. 我想开始跑步锻炼, 完全没基础, 前四周该怎么安排?
+4. 手机电池一天就没电了, 有哪些省电的办法?
+5. 给朋友写一段简短温馨的生日祝福, 他刚换了新工作。
+6. 解释一下为什么天空是蓝色的, 用小学生能听懂的话。
+7. 家里五岁小孩总问"为什么月亮跟着我走", 该怎么回答比较好?
+8. 推荐三类适合通勤路上听的轻松有声书, 并说明理由。
+9. What are some tips for keeping houseplants alive if I often forget to water them?
+10. My laptop fan is very loud lately. What could be the reasons and what should I check first?
+11. Plan a relaxed one-day itinerary for visiting a new city, assuming I like food and museums.
+12. How do I politely decline a meeting invitation at work without sounding rude? Give a short example email.
+
+基准文本: 官方 bf16 模型按官方 chat 模板 (add_generation_prompt=True, 默认思考模式) 对每题**贪心生成**
+(do_sample=False, max_new_tokens=512), 得到 12 条固定 token 序列 (prompt + 回答, 回答含思考段, 共 4760 个
+回答区 token), 固化落盘 —— 即 on-policy 评测: 衡量的是量化模型在 bf16 自己的贪心路径上的分布保真度。
+
+### 4.2 运行与指标采集 (eval_daily.py, 所有模型同一代码路径)
+
+每个被测模型 (bf16 加载, compressed-tensors checkpoint 由 transformers 解压) 对 12 条固化序列各做一次
+整段 forward (teacher-forcing, 无生成), 取 logits 的 f32 log_softmax, **只统计回答区** (prompt 之后的全部
+预测位置, 共 4760 个):
+
+- **ppl**: 回答区逐位置 NLL = −log p(目标 token) 的平均值取 exp。
+- **top1 一致率**: 本模型 argmax 与 bf16 参考 argmax 相同的位置占比。
+- **近似 KL** (对 bf16): 参考侧预先为每个位置存 top-128 的 token id 与 logprob, 以及尾部质量
+  log(1−Σ p_top128); 被测模型在参考 top-128 的 id 上取 logprob q_i, 近似
+  KL ≈ Σ_{i∈top128} p_i(log p_i − log q_i) + p_tail(log p_tail − log q_tail), 其中 q_tail = 1 − Σ q_i
+  (截断 + 尾桶归并; 系统性略低估真 KL, 但所有模型同一定义, 族间可比)。
+
+### 4.3 GGUF 桥接 (gguf_to_hf.py)
+
+GGUF 模型反量化 (gguf-py 官方实现) 并逆转换重建为 HF bf16 checkpoint, 从而进同一评测器。
+逆转换要点 (qwen3_5, K=16 key 头 / V=48 value 头 / D=128): V 头交织→分组重排的逆置换
+(作用于 in_proj_qkv 的 V 行段 / in_proj_z / b / a / conv1d V 通道 / out_proj 列 / A_log / dt_bias);
+融合拆分 attn_qkv_gate=[qkv;z]、ssm_beta_alpha=[b;a] (cat dim0); `ssm_a = -exp(A_log)` 反解 log(−a);
+offset-norm (input/post/final/q_norm/k_norm 共 161 个) GGUF 存 w+1, 逆向减 1; conv [10240,4]→[10240,1,4]。
+**自检**: bf16 GGUF 往返重建 vs 原始 HF, 851 张量中 825 逐位一致, 26 个 norm 差 ≤1 个 f32 ulp
+(正向 (1+w) 的 f32 吸收, GGUF 侧信息已丢, 运行时同值, 不可恢复也无影响)。
+
+### 4.4 GLM 部署镜像 (eval_mix.py)
+
+现有 GPTQ 导出原样加载 (CompressedTensorsConfig(run_compressed=False), 否则量化模块无裸 .weight),
+显存内把注意力位权重替换为 q4_K(原始母版) —— 编码用 GLM CUDA 侧同款 llama.cpp b80ec40d 编译的
+libggml (ggml_quantize_chunk, 无 imatrix), 解码用 gguf-py。零重量化。
+模块对应 (qwen→GLM): mlp.gate/up/down (占被量化参数 69%) ↔ 路由/共享专家 = NPU W4A8 位;
+self_attn.q/k/v/o + linear_attn.in_proj_qkv/z/out (31%) ↔ MLA 投影 = GPU q4_K 位;
+in_proj_a/b/conv/A_log/dt_bias/norm/embed/lm_head ↔ GLM 保高精度清单。
+
+## 5. 结果读法 (总表见第 0 节)
+
+1. 注意力位换 q4_K 把 2bit 档救回 8~11pp ("全 2bit"口径夸大了专家低位的损伤), 但专家纯 2bit 仍不可用。
+2. 均匀 GPTQ 3bit 输同 bpw 的 IQ3_XXS ~6pp; 混合位宽效率惊人 (Q2_K ~2.6bpw 的 84.6% 超过纯 int3 3.125bpw) —
+   NPU 按矩阵选 kernel (W2/W3/W4 共存) 天然支持 Q2_K 式分配, 是下一个值得做的实验。
+3. 自制 GPTQ-only int4 全面不输 RedHat 的 AWQ+GPTQ → 管线可信; 4bit 档各家族 90~92% 收敛。
+
+## 6. 保留项 / 误差条
+
+- 评测集小 (4760 tok), top1 ±1.5pp; 12 题覆盖日常中英场景, 不覆盖代码/数学重任务。
+- 镜像配置的 FFN 权重是当初与"GPTQ 化注意力"一起逐层校准的 (非 q4_K 注意力), 严格镜像应重校准 (二阶效应, 方向略好)。
+- qwen3_5 混合线性注意力对量化显著比 dense 敏感 (Q3_K_M 全文口径 ppl +13.6%, 两家族都有 ~1% 位置灾难重尾),
+  绝对数对 GLM (MoE+MLA) 偏悲观, 家族间相对排序预计可迁移; GLM 上的最终数字待 GLM 管线实测。
+- 2bit 的 GPTQ 未做调参轮 (damp/clip 搜索/asym/AWQ), 以上是下界 — 但与 VQ 的差距 (10pp 级) 预计调参补不齐。
+
+## 7. 310P kernel 速度背景 (独立原型单芯实测, 2026-12-07)
+
+W4A8 基线 303-352 Gw/s (166-192 GB/s, 复现生产数字); **W2A8 = 422-478 Gw/s, 每权重仅快 1.36-1.40x**
+(非字节比例 1.84x — 每权重恒定的 And→UB→L1→L0B→mmad 链 ~480 Gw/s/芯成为新墙);
+**W3A8 (crumb+bit 双位平面) = 228-253 Gw/s, 比 W4 慢 ~40%, 速度判死** (字节省 23% 但每权重向量/cube/搬运 ×2)。
+三格式正确性 vs f64 参考全部 ≤5e-6。结合精度结论: W2A8 速度收益实、精度不过线; W3A8 精度边缘、速度无收益 —
+纯低位两条路都不成立, 混合位宽是唯一值得继续的方向。
