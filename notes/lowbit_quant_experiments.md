@@ -8,28 +8,33 @@
 ## 0. 结果总表 (统一标准)
 
 评测方法与指标定义见第 4 节; bf16 基线回答区 ppl 1.401, top1 噪声 ±1.5pp。
-"GPTQ-FFN + attn q4_K" 是镜像 GLM 部署的混合量化方式 (FFN=GPTQ 变量, 注意力=llama.cpp q4_K 固定);
-混合行的名义 bpw 为两部分按参数量 (69%/31%) 加权。按 top1 排序:
+命名: "专家" = FFN (GLM 的 NPU 专家位, 占被量化参数 69%), "剩余" = 注意力投影 (GLM 的 CUDA q4_K 位, 31%),
+"全部" = 全部被量化 Linear; "直接量化" = RTN 取整无补偿 (与 GPTQ 同格点同 scale); 小写 qx/iqx 行为 llama.cpp
+全模型量化 (带同批语料 imatrix)。混合行的名义 bpw 按两部分参数量加权。按 top1 排序:
 
-| 配置 | 量化方式 | 名义 bpw | 回答区 ppl | top1 | 近似 KL |
-|---|---|---|---|---|---|
-| bf16 (基准) | — | 16 | 1.401 | — | — |
-| FFN int4 g128 + attn q4_K | 混合 (GLM 镜像) | ~4.2 | 1.470 | 92.12% | 0.045 |
-| int4 g128 全模型 | GPTQ | 4.125 | 1.477 | 91.60% | 0.048 |
-| RedHat int4 | AWQ+GPTQ | 4.125 | 1.474 | 90.99% | 0.047 |
-| Q3_K_M | GGUF k-quant | ~3.9 混合 | 1.479 | 90.15% | 0.056 |
-| IQ3_XXS | GGUF i-quant | 3.06 | 1.557 | 87.46% | 0.099 |
-| Q2_K | GGUF k-quant | ~2.6 混合 | 1.641 | 84.58% | 0.163 |
-| FFN int3 g128 + attn q4_K | 混合 (GLM 镜像) | ~3.6 | 1.675 | 83.80% | 0.165 |
-| int3 g128 全模型 | GPTQ | 3.125 | 1.785 | 81.18% | 0.233 |
-| IQ2_XXS | GGUF i-quant | 2.06 | 2.126 | 76.30% | 0.372 |
-| IQ1_M | GGUF i-quant | 1.75 | 2.968 | 67.79% | 0.690 |
-| FFN int2 g32 + attn q4_K | 混合 (GLM 镜像) | ~3.1 | 3.254 | 65.92% | 0.774 |
-| FFN int2 g64 + attn q4_K | 混合 (GLM 镜像) | ~2.9 | 4.164 | 61.11% | 1.021 |
-| int2 g32 全模型 | GPTQ | 2.5 | 5.072 | 58.36% | 1.177 |
-| FFN int2 g128 + attn q4_K | 混合 (GLM 镜像) | ~2.9 | 5.757 | 57.61% | 1.316 |
-| int2 g64 全模型 | GPTQ | 2.25 | 8.076 | 52.46% | 1.632 |
-| int2 g128 全模型 | GPTQ | 2.125 | 13.00 | 46.47% | 2.075 |
+| 配置 | 名义 bpw | 回答区 ppl | top1 | 近似 KL |
+|---|---|---|---|---|
+| bf16 (基准) | 16 | 1.401 | — | — |
+| q4_K_M | ~5.0 混合 | 1.422 | 95.29% | 0.014 |
+| 专家: 4bit g128 (GPTQ), 剩余: q4_K | ~4.2 | 1.470 | 92.12% | 0.045 |
+| 全部: 4bit g128 (GPTQ) | 4.125 | 1.477 | 91.60% | 0.048 |
+| 专家: 4bit g128 (直接量化), 剩余: q4_K | ~4.2 | 1.455 | 91.22% | 0.053 |
+| 全部: 4bit g128 (AWQ+GPTQ, RedHat 官方) | 4.125 | 1.474 | 90.99% | 0.047 |
+| q3_K_M | ~3.9 混合 | 1.479 | 90.15% | 0.056 |
+| iq3_XXS | 3.06 | 1.557 | 87.46% | 0.099 |
+| q2_K | ~2.6 混合 | 1.641 | 84.58% | 0.163 |
+| 专家: 3bit g128 (GPTQ), 剩余: q4_K | ~3.6 | 1.675 | 83.80% | 0.165 |
+| 全部: 3bit g128 (GPTQ) | 3.125 | 1.785 | 81.18% | 0.233 |
+| 专家: 3bit g128 (直接量化), 剩余: q4_K | ~3.6 | 1.865 | 80.29% | 0.249 |
+| iq2_XXS | 2.06 | 2.126 | 76.30% | 0.372 |
+| iq1_M | 1.75 | 2.968 | 67.79% | 0.690 |
+| 专家: 2bit g32 (GPTQ), 剩余: q4_K | ~3.1 | 3.254 | 65.92% | 0.774 |
+| 专家: 2bit g64 (GPTQ), 剩余: q4_K | ~2.9 | 4.164 | 61.11% | 1.021 |
+| 全部: 2bit g32 (GPTQ) | 2.5 | 5.072 | 58.36% | 1.177 |
+| 专家: 2bit g128 (GPTQ), 剩余: q4_K | ~2.9 | 5.757 | 57.61% | 1.316 |
+| 全部: 2bit g64 (GPTQ) | 2.25 | 8.076 | 52.46% | 1.632 |
+| 全部: 2bit g128 (GPTQ) | 2.125 | 13.00 | 46.47% | 2.075 |
+| 专家: 2bit g32 (直接量化), 剩余: q4_K | ~3.1 | 40.77 | 33.93% | 3.209 |
 
 核心结论:
 
@@ -39,6 +44,9 @@
 - **专家 3bit ≈ 83.8% top1 / ppl 1.68**, 可用边缘偏上 (GLM 大 MoE 预计更好); 但 W3A8 kernel 比 W4A8 慢 40%, 价值只在容量。
 - **同 bpw 下 VQ/非均匀格点碾压均匀格点** (IQ2_XXS 2.06bpw 76.3% >> int2 g32 2.5bpw 58.4%@全量化口径);
   VQ 在 310P 因向量查表墙不可部署 → 310P 低位的现实出路是**混合位宽分配** (Q2_K 式: 敏感矩阵高位) 或训练类方法。
+- **GPTQ 补偿的价值随位宽急剧放大** (RTN 对照, 同格点同 scale 仅去补偿): 4bit 差距在噪声内 (91.2 vs 92.1,
+  RTN 就够), 3bit 差 3.5pp, **2bit 下 RTN 直接崩盘 (ppl 40.8 / top1 33.9%), GPTQ 是从崩溃救回 66% 的决定性因素**;
+  连带推论: RTN+clip 类的 2bit checkpoint (如 K3.1 的 UVMAX) 质量风险比先前估计更大。
 - **低位宽评测必须 on-policy**: int2 g128 在同分布 held-out 文本上仅 ppl +33%, 在模型自己的贪心路径上 ppl ×9.3 / top1 46%。
 
 ## 1. 量化环境
@@ -109,18 +117,22 @@ int4 18.12 / int3 15.28 / int2 12.45 / int2-g64 12.81 / int2-g32 13.51 GiB。
 
 12 个自拟日常问题 (中英混合, 与校准语料完全无关), 每题一条单轮 user 消息:
 
-1. 早上起床总觉得很困, 有什么改善睡眠质量的实用建议?
-2. 周末想做一顿简单又好吃的晚餐, 推荐两个家常菜做法, 步骤简短些。
-3. 我想开始跑步锻炼, 完全没基础, 前四周该怎么安排?
-4. 手机电池一天就没电了, 有哪些省电的办法?
-5. 给朋友写一段简短温馨的生日祝福, 他刚换了新工作。
-6. 解释一下为什么天空是蓝色的, 用小学生能听懂的话。
-7. 家里五岁小孩总问"为什么月亮跟着我走", 该怎么回答比较好?
-8. 推荐三类适合通勤路上听的轻松有声书, 并说明理由。
-9. What are some tips for keeping houseplants alive if I often forget to water them?
-10. My laptop fan is very loud lately. What could be the reasons and what should I check first?
-11. Plan a relaxed one-day itinerary for visiting a new city, assuming I like food and museums.
-12. How do I politely decline a meeting invitation at work without sounding rude? Give a short example email.
+```json
+[
+  "早上起床总觉得很困, 有什么改善睡眠质量的实用建议?",
+  "周末想做一顿简单又好吃的晚餐, 推荐两个家常菜做法, 步骤简短些。",
+  "我想开始跑步锻炼, 完全没基础, 前四周该怎么安排?",
+  "手机电池一天就没电了, 有哪些省电的办法?",
+  "给朋友写一段简短温馨的生日祝福, 他刚换了新工作。",
+  "解释一下为什么天空是蓝色的, 用小学生能听懂的话。",
+  "家里五岁小孩总问\"为什么月亮跟着我走\", 该怎么回答比较好?",
+  "推荐三类适合通勤路上听的轻松有声书, 并说明理由。",
+  "What are some tips for keeping houseplants alive if I often forget to water them?",
+  "My laptop fan is very loud lately. What could be the reasons and what should I check first?",
+  "Plan a relaxed one-day itinerary for visiting a new city, assuming I like food and museums.",
+  "How do I politely decline a meeting invitation at work without sounding rude? Give a short example email."
+]
+```
 
 基准文本: 官方 bf16 模型按官方 chat 模板 (add_generation_prompt=True, 默认思考模式) 对每题**贪心生成**
 (do_sample=False, max_new_tokens=512), 得到 12 条固定 token 序列 (prompt + 回答, 回答含思考段, 共 4760 个
@@ -158,12 +170,21 @@ libggml (ggml_quantize_chunk, 无 imatrix), 解码用 gguf-py。零重量化。
 self_attn.q/k/v/o + linear_attn.in_proj_qkv/z/out (31%) ↔ MLA 投影 = GPU q4_K 位;
 in_proj_a/b/conv/A_log/dt_bias/norm/embed/lm_head ↔ GLM 保高精度清单。
 
+### 4.5 RTN 对照 (无补偿直接取整)
+
+"RTN 无补偿"三档 = 不做任何校准: 加载 bf16 母版, FFN 权重按与 GPTQ 完全相同的格点就地取整
+(int 对称, scale = 组内 absmax/qmax, RNE 取整, clamp 到 [−2^(b−1), 2^(b−1)−1]), 注意力照旧替换 q4_K(母版),
+eval_mix.py --rtn-bits/--rtn-group 实现。与镜像配置严格同口径, 差值即 GPTQ 误差补偿的净收益。
+
 ## 5. 结果读法 (总表见第 0 节)
 
 1. 注意力位换 q4_K 把 2bit 档救回 8~11pp ("全 2bit"口径夸大了专家低位的损伤), 但专家纯 2bit 仍不可用。
 2. 均匀 GPTQ 3bit 输同 bpw 的 IQ3_XXS ~6pp; 混合位宽效率惊人 (Q2_K ~2.6bpw 的 84.6% 超过纯 int3 3.125bpw) —
    NPU 按矩阵选 kernel (W2/W3/W4 共存) 天然支持 Q2_K 式分配, 是下一个值得做的实验。
-3. 自制 GPTQ-only int4 全面不输 RedHat 的 AWQ+GPTQ → 管线可信; 4bit 档各家族 90~92% 收敛。
+3. 自制 GPTQ-only int4 全面不输 RedHat 的 AWQ+GPTQ → 管线可信; 4bit 档 int 系各方案 90~92% 收敛。
+4. q4_K_M (约 5.0bpw, q4/q6 混合 + imatrix) 以 95.3%/KL 0.014 全场最佳 — 比 int4 g128 系高 3pp,
+   代价是 ~0.9bpw 预算; 再次印证"混合分配 + 非均匀格点"的效率, 也给 GLM 的 CUDA 侧 (纯 q4_K, 4.5bpw 无
+   imatrix) 一个上下界参照。
 
 ## 6. 保留项 / 误差条
 
