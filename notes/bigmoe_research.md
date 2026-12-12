@@ -35,7 +35,7 @@
 | 方案 | 单流 decode | prefill | 要点 |
 |---|---|---|---|
 | GLM-5.3 @ 4 duo + GPU, 全驻留 | **~50 tok/s, +MTP ~80** | 1000-3000 | 容量余 ~12% (443.6 vs 396GB), 全部环节有同源实测, **推荐方案** |
-| K3.1 @ 17-18 duo 纯 NPU, 全驻留 | 33-40 | 1000-2500 | 专家 1347GiB 是 17 卡下限; 单机插不下, 要专用整机/多机 |
+| K3.1 @ 16+ duo 纯 NPU, 全驻留 | 33-40 | 1000-2500 | 专家 1347GiB=1446GB, 每 duo 实测可分配 96.4GB → 16 卡起 (15 卡差 0.5GB 打平); 单机 PCIe switch 级联即可扩, 代价是上行带宽共享 |
 | K3.1 @ 16 duo + GPU | 45-47 | 同上 | GPU 加分 ~15-20%: 每层汇合点 4->2 + 独吞 MLA/DSA |
 | K3.1 @ 4 duo + GPU 四级缓存 (GPU/NPU/RAM/盘) | 初判 28-32, **按路由均匀性修正后 ~5-6; 全压 1.6-1.75bpw 免盘后 ~20** | 200-400 | 见第 5 节, 分层量化在 K3.1 上失效 |
 | 基线: GPU 当 NPU 用的均匀 TP | GLM ~40 | — | 任何异构设计必须赢它; GPU 值不值得特殊对待 = 它占系统总带宽比例 (GLM 45% / K3.1@16+ 15%) |
@@ -45,7 +45,7 @@
 2. **单流下 GPU/NPU 读数不可重叠** (层内依赖串行), 时间是加法; 真并行只有 >=2 错峰 micro-batch (attention/FFN 两批重叠, B=4 拆 2x2 约 +40%)
 3. **专家切分用 TP 不用 EP**: 并行度上限 TP=芯数 vs EP=激活专家数; 且 gated 预下发下 EP 连扇出都省不全 (空铃也要敲)
 4. **同步是成本主宰**: hop 数是结构常数 (GLM 2/层, K3.1 带 GPU 2/层 = 中段 o/norm/down/gate/up 全在 GPU 本地; 纯 NPU 4/层), 乘以单价 (doorbell 后 ~25-40µs/点); 32+ 芯时 ~6µs x N 的 PCIe 小拷贝扇出是新的规模墙, 待验证: 铃嵌广播数据尾字 / 多线程并发小 memcpy 是否被驱动串行化
-5. CPU 角色 = qwen hostx 原则放大: 只做无权重向量操作 (归约/norm/量化/topk/采样), ~2ms/token; 16 核需 poller 合并; naive row-split allreduce 会让 host RAM 把 prefill 封顶 ~400 tok/s, 必须 gather 式切法 (o_proj 回传头输出 1.5KB/芯而非 partial 28.7KB, 省 19 倍)
+5. CPU 角色 = qwen hostx 原则放大: CPU 该承担的尽量多 — 凡是无权重的向量操作 (归约/norm/量化/topk/采样等) 都由 CPU 做, 仅带权重的运算才可以放到 CUDA/NPU; 合计 ~2ms/token; 16 核需 poller 合并; naive row-split allreduce 会让 host RAM 把 prefill 封顶 ~400 tok/s, 必须 gather 式切法 (o_proj 回传头输出 1.5KB/芯而非 partial 28.7KB, 省 19 倍)
 6. decode 的 PCIe 流量是 ctx 无关常数 (GLM ~13MB/token, K3.1 带 GPU ~55MB, 纯 NPU ~270-310MB); 随 ctx 增长的只有 indexer 全历史扫描 (设备本地, 1M ctx 2.3ms) 和 KV 存储; KDA 零增长
 7. DSA indexer 计算量 = ctx x 8192 FLOP/层: ctx<=32k 可放 CPU (零通信), 128k 是分水岭, 更长只有 GPU 全包干净
 

@@ -62,7 +62,7 @@ EPS = 1e-6, THETA = 1e7
 
 - `Pool::init(n)` 启动 n-1 个 detach 的工作线程, 主线程是第 0 号线程, 也参与计算
 - `Pool::run(items, f)`: 把任务 `f(item, tid)` 分成 `items` 份。主线程设置函数指针和任务数, 重置原子计数器 `G_next`, 然后 `G_gen` 加 1 并 `notify_all`。所有线程 (包括主线程) 循环 `G_next.fetch_add(1)` 取任务, 直到取完。主线程自己做完后自旋等待 `G_pending` 归零 (每个工作线程完成后减 1)
-- 工作线程等待新任务时, 先 `_mm_pause` 自旋 20000 次, 之后进入 `std::atomic::wait` (futex) 休眠, 所以空闲时不会占满 CPU
+- 工作线程等待新任务时, 先裸自旋 500000 次 (循环体只有原子读, 无 pause/yield), 之后进入 `std::atomic::wait` (futex) 休眠, 所以空闲时不会占满 CPU
 - 任务数为 1 或单线程时直接在主线程顺序执行
 - 不支持嵌套调用 `run`; `tid` 用来索引每线程缓冲
 
