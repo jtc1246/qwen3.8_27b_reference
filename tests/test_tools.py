@@ -13,10 +13,10 @@ import qwen
 import qwen_tok
 import server
 
-MODELS = os.environ.get("QWEN_MODELS", "/root/local_llm/models")
-qwen_tok.load(f"{MODELS}/qwen38_27b_hf/tokenizer.json")
+HF = os.environ.get("QWEN_HF", "/root/local_llm/models/qwen38_27b_hf")  # 官方 HF 目录完整路径 (环境变量可覆盖)
+qwen_tok.load(f"{HF}/tokenizer.json")
 server.G_imgproc = type("X", (), {"merge_size": 2})()
-full = Tokenizer.from_file(f"{MODELS}/qwen38_27b_hf/tokenizer.json")
+full = Tokenizer.from_file(f"{HF}/tokenizer.json")
 
 
 class Gen(Extension): # 模板的 {% generation %} 标签 (transformers 扩展): 原样渲染内容
@@ -33,7 +33,7 @@ class Gen(Extension): # 模板的 {% generation %} 标签 (transformers 扩展):
 
 env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", Gen])
 env.filters["tojson"] = lambda x, ensure_ascii=False, **kw: json.dumps(x, ensure_ascii=ensure_ascii, **kw) # transformers 的 tojson
-tpl = env.from_string(open(f"{MODELS}/qwen38_27b_hf/chat_template.jinja", encoding="utf-8").read())
+tpl = env.from_string(open(f"{HF}/chat_template.jinja", encoding="utf-8").read())
 C = qwen_tok.CTL
 enc = qwen_tok.encode
 TC, TCE = C["<tool_call>"], C["</tool_call>"]

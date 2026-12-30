@@ -225,4 +225,4 @@ python 代码在仓库根目录, 与具体后端无关 (各后端只有 C++ 库,
   - `tests/test_continue.py` (续写)、`tests/test_tools.py` (函数调用)、`tests/test_wasm_output.py` (自定义采样的输出通道)
   - `tests/bench_api.py`: 上面性能测试的客户端 (只用标准库)
 - 其他测试 (直接加载 C++ 库, 不需要服务): `tests/smoke_test.py` (冒烟测试), `tests/cuda_vs_cpu.py` (CPU 与 CUDA 逐层数值对比), `tests/bench.py` (prefill / decode 速度), `tests/bench_engine.py` (cuda 引擎模式速度), `tests/doorbell_cmp.py` (NPU doorbell 与 sync 路径逐 token 对比)
-- 测试脚本的模型默认路径是本人本机的 `/root/local_llm/models`, 可用环境变量 `QWEN_MODELS` 改权重根目录 (目录下按 `qwen38_27b_q4km/`、`qwen38_27b_redhat_int4/`、`qwen38_27b_hf/` 放置), 或用各脚本的命令行参数直接指定
+- 测试脚本的模型默认路径是本人本机的, 每个资源一个独立环境变量 (完整路径): `QWEN_GGUF` (gguf 文件)、`QWEN_ST` (safetensors 权重文件)、`QWEN_HF` (官方 HF 目录), 或用各脚本的命令行参数直接指定

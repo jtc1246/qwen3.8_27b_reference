@@ -7,8 +7,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import qwen_tok
 import server
 
-MODELS = os.environ.get("QWEN_MODELS", "/root/local_llm/models")
-qwen_tok.load(f"{MODELS}/qwen38_27b_hf/tokenizer.json")
+HF = os.environ.get("QWEN_HF", "/root/local_llm/models/qwen38_27b_hf")  # 官方 HF 目录完整路径 (环境变量可覆盖)
+qwen_tok.load(f"{HF}/tokenizer.json")
 server.G_imgproc = type("X", (), {"merge_size": 2})() # build_tokens 只用 merge_size, 不加载真的图片预处理
 C = qwen_tok.CTL
 enc = qwen_tok.encode

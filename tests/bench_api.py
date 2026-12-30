@@ -14,7 +14,7 @@ import qwen_tok
 PADS = ("", "的", "7 ", "的7 ", "7 7 ", "的7 7 ", "7 7 7 ", "的7 7 7 ")  # 放 content 最前的微调填充 ('7 '=2, '的'=1), 逐个试到恰好相等
 p = argparse.ArgumentParser()
 p.add_argument("--base", default="http://127.0.0.1:8003/v1")
-p.add_argument("--hf-dir", default=os.environ.get("QWEN_MODELS", "/root/local_llm/models") + "/qwen38_27b_hf")
+p.add_argument("--hf-dir", default=os.environ.get("QWEN_HF", "/root/local_llm/models/qwen38_27b_hf"))
 p.add_argument("--cache-dir", default=None, help="服务端的缓存目录 (监视用, 必须与服务端一致; bigpf / all 阶段必填)")
 p.add_argument("--kmax", type=int, default=240, help="超长请求的 chunk 数 (每个 1024 token)")
 p.add_argument("--phase", default="all", choices=["sanity", "bigpf", "decode", "all", "ttft"])

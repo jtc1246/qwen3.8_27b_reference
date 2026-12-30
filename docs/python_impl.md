@@ -92,5 +92,5 @@ OpenAI 兼容服务 (单个后端)。
 - `tests/test_router.py`: 路由测试 (模型列表、按模型名转发、大小写、不匹配 / 匹配多个时报错)
 - `tests/test_wasm_sampler.py`: 自定义采样测试, 覆盖范围见 [custom_sampler.md](custom_sampler.md) 第二部分第 6 节
 - `tests/test_wasm_output.py`: 自定义采样的输出通道测试
-- `tests/test_continue.py` / `tests/test_tools.py`: 续写 / 函数调用测试 (需要服务, 另读 `QWEN_MODELS` 下的 tokenizer)
+- `tests/test_continue.py` / `tests/test_tools.py`: 续写 / 函数调用测试 (需要服务, 另读 `QWEN_HF` 目录下的 tokenizer)
 - `tests/bench_api.py`: 经 OpenAI 服务的速度测试 (README 性能数据的来源); `tests/bench_engine.py`: cuda 引擎模式速度; `tests/doorbell_cmp.py`: NPU doorbell 与 sync 路径逐 token 对比
