@@ -11,6 +11,6 @@ set -o pipefail
 cd "$(readlink -f "$(dirname "$0")")"
 conda activate local_llm
 
-log_file="logs/$(date +%Y%m%d_%H%M%S_%3N).txt"
+log_file="/root/local_llm/prod_logs/qwen38_27b/$(date +%Y%m%d_%H%M%S_%3N).txt" # 服务日志统一放仓库外 prod_logs
 
-python -u router.py --gguf ../models/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf --st ../models/qwen38_27b_redhat_int4/model.safetensors --hf-dir ../models/qwen38_27b_hf --cache-dir ../kv_cache/ > "$log_file" 2>&1
+python -u router.py --gguf /root/local_llm/models/qwen38_27b_q4km/Qwen3.8-27B-Q4_K_M.gguf --st /root/local_llm/models/qwen38_27b_redhat_int4/model.safetensors --hf-dir /root/local_llm/models/qwen38_27b_hf --cache-dir /root/local_llm/kv_caches/qwen38_27b/ > "$log_file" 2>&1
